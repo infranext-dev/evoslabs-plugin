@@ -1,0 +1,21 @@
+# Gradle
+.gradle/
+build/
+
+# IDE & Editor files
+.idea/
+*.iml
+.vscode/
+*.ipr
+*.iws
+
+# Test & Server runs
+run/
+cache/
+logs/
+plugins/
+*.log
+
+# System files
+.DS_Store
+Thumbs.db

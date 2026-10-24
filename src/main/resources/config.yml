@@ -1,0 +1,15 @@
+# EvosLabs Plugin Configuration
+# https://evoslabs.com
+
+# Backend connection settings
+api:
+  url: "https://api.evoslabs.com"
+  # Pairing token obtained from the EvosLabs project dashboard
+  token: ""
+
+# Automatic script synchronization settings
+sync:
+  # Whether to automatically reload scripts via Skript after syncing
+  auto_reload: true
+  # Check interval in seconds if polling
+  interval_seconds: 30

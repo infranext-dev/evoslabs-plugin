@@ -1,0 +1,17 @@
+name: EvosLabs
+version: "${version}"
+main: com.evoslabs.plugin.EvosLabsPlugin
+description: Connect a Paper server to EvosLabs.
+api-version: "26.3"
+authors: [EvosLabs]
+website: https://evoslabs.com
+softdepend: [Skript]
+commands:
+  evoslabs:
+    description: Manage the EvosLabs connection.
+    usage: /evoslabs <status|link|sync|reload>
+    permission: evoslabs.admin
+permissions:
+  evoslabs.admin:
+    description: Manage the EvosLabs connection.
+    default: op
