@@ -1,15 +1,25 @@
 # EvosLabs Plugin Configuration
-# https://evoslabs.com
+# https://evoslabs.dev/
 
-# Backend connection settings
 api:
-  url: "https://api.evoslabs.com"
-  # Pairing token obtained from the EvosLabs project dashboard
-  token: ""
+  # Backend base URL. Change this only for staging or local development.
+  url: "https://api.evoslabs.dev"
 
-# Automatic script synchronization settings
+# Script synchronization
 sync:
-  # Whether to automatically reload scripts via Skript after syncing
+  # The folder under plugins/Skript/scripts that EvosLabs owns. Every project
+  # path is written beneath it, and the plugin never deletes or rewrites
+  # anything outside it.
+  folder: "evoslabs"
+  # How often the plugin asks the backend for work, in seconds.
+  poll_interval_seconds: 5
+  # How long to keep collecting console errors after a reload finishes, so
+  # errors raised from "on load" handlers are included. Milliseconds.
+  verify_window_ms: 1500
+  # Reload scripts after writing them. Turn this off only if another process
+  # reloads Skript for you; the next sync will report the scripts as not loaded.
   auto_reload: true
-  # Check interval in seconds if polling
-  interval_seconds: 30
+
+# Optional display name for this server on the EvosLabs dashboard.
+# Empty means the Bukkit implementation name (for example "Paper").
+server_name: ""

@@ -1,0 +1,97 @@
+name: Release
+
+# A tag is the release trigger. The tag supplies the plugin version, the build
+# embeds it in plugin.yml and the jar manifest, and the workflow attaches the
+# jar plus a checksum to a GitHub Release.
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve and validate the version
+        id: version
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} is not a release version (expected vMAJOR.MINOR.PATCH)."
+            exit 1
+          fi
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Java 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      # `build` runs the unit tests and produces the jar. The version is a
+      # Gradle property, so a local build stays on the SNAPSHOT line while a
+      # release build is reproducible from the tag alone.
+      - name: Build release jar
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+        run: ./gradlew --no-daemon clean build -Pversion="$VERSION"
+
+      - name: Verify the artifact
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          jar="build/libs/EvosLabs-${VERSION}.jar"
+          test -f "$jar"
+          unzip -p "$jar" plugin.yml | grep -q "version: \"${VERSION}\""
+          sha256sum "$jar" > "${jar}.sha256"
+          cat "${jar}.sha256"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          cat > release-notes.md <<EOF
+          EvosLabs Paper plugin ${VERSION}.
+
+          ## Requirements
+
+          - Paper 26.3 or newer (Java 25)
+          - Skript 2.7–2.17+ (2.11+ uses Skript's script loader directly; older
+            versions reload through \`/sk reload\`)
+
+          ## Install
+
+          1. Put \`EvosLabs-${VERSION}.jar\` in the server's \`plugins/\` folder.
+          2. Install Skript if it is not already installed, then restart the server.
+          3. In EvosLabs, open the project Overview and click **Link with server**.
+          4. Run the generated \`/evos link <code>\` command in the server console
+             or as an operator.
+
+          The plugin writes only under \`plugins/Skript/scripts/evoslabs\`.
+          Scripts are reloaded only when their content changed; a failed reload is
+          retried on the next sync. Local edits to managed files are backed up under
+          \`plugins/EvosLabs/backups\` before the workspace copy is written.
+
+          See the [README](https://github.com/${GITHUB_REPOSITORY}#readme) for
+          configuration and commands.
+          EOF
+          gh release create "$GITHUB_REF_NAME" \
+            "build/libs/EvosLabs-${VERSION}.jar" \
+            "build/libs/EvosLabs-${VERSION}.jar.sha256" \
+            --title "EvosLabs ${VERSION}" \
+            --notes-file release-notes.md
