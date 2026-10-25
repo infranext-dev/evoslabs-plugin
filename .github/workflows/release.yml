@@ -57,7 +57,10 @@ jobs:
           jar="build/libs/EvosLabs-${VERSION}.jar"
           test -f "$jar"
           unzip -p "$jar" plugin.yml | grep -q "version: \"${VERSION}\""
-          sha256sum "$jar" > "${jar}.sha256"
+          # Name the file the way a downloader sees it, not by its build path,
+          # so `sha256sum -c EvosLabs-${VERSION}.jar.sha256` works after both
+          # assets are downloaded into one folder.
+          (cd build/libs && sha256sum "EvosLabs-${VERSION}.jar") > "${jar}.sha256"
           cat "${jar}.sha256"
 
       - name: Publish GitHub Release
