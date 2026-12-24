@@ -366,6 +366,51 @@ class ModernSkriptBridgeTest {
     }
 
     @Test
+    void terminationDuringMainStopIsRecheckedBeforeCloseReturns() {
+        RejectingScheduler rejecting = useRejectingScheduler(true);
+        ReloadHandle handle = bridge.reload(request(5_000));
+
+        terminateWhileStopIsBlocked(handle);
+        assertTrue(handle.completion().isDone(), "completion stranded after main close");
+        boolean exceptional = handle.completion().isCompletedExceptionally();
+        handle.cancel();
+
+        assertAll(
+                () -> assertTrue(rejecting.rejections.get() > 0),
+                () -> assertEquals(1, access.capture.stopCalls),
+                () -> assertTrue(access.capture.getLogCalls <= 1),
+                () -> assertTrue(access.logAllCalls <= 1),
+                () -> assertTrue(access.offMainCalls.isEmpty(), access.offMainCalls::toString),
+                () -> {
+                    if (!exceptional) {
+                        assertEquals(1, access.capture.getLogCalls);
+                        assertEquals(1, access.logAllCalls);
+                    }
+                }
+        );
+    }
+
+    @Test
+    void stopFailureDuringTerminationAlsoFinishesAfterMainClose() {
+        RejectingScheduler rejecting = useRejectingScheduler(true);
+        access.capture.failStop(new IllegalStateException("stop failed"));
+        ReloadHandle handle = bridge.reload(request(5_000));
+
+        terminateWhileStopIsBlocked(handle);
+        assertTrue(handle.completion().isDone(), "stop-failure exit stranded completion");
+        assertTrue(handle.completion().isCompletedExceptionally());
+        handle.cancel();
+
+        assertAll(
+                () -> assertTrue(rejecting.rejections.get() > 0),
+                () -> assertEquals(1, access.capture.stopCalls),
+                () -> assertTrue(access.capture.getLogCalls <= 1),
+                () -> assertEquals(0, access.logAllCalls),
+                () -> assertTrue(access.offMainCalls.isEmpty(), access.offMainCalls::toString)
+        );
+    }
+
+    @Test
     void mainSchedulerRejectionRunsTerminationAndCleanupDirectly() {
         RejectingScheduler rejecting = useRejectingScheduler(true);
         access.completeInline = true;
@@ -448,6 +493,34 @@ class ModernSkriptBridgeTest {
 
     private void completeLoadOnWorker() {
         runOffMain(() -> access.loadFuture.complete(new ScriptInfo()));
+    }
+
+    private void terminateWhileStopIsBlocked(ReloadHandle handle) {
+        CountDownLatch stopEntered = new CountDownLatch(1);
+        CountDownLatch releaseStop = new CountDownLatch(1);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        access.capture.blockStop(stopEntered, releaseStop);
+        Thread worker = new Thread(() -> {
+            try {
+                awaitLatch(stopEntered);
+                assertFalse(handle.completion().isDone(), "completed while load was alive");
+                access.loadFuture.complete(new ScriptInfo());
+            } catch (Throwable throwable) {
+                failure.set(throwable);
+            } finally {
+                releaseStop.countDown();
+            }
+        }, "modern-bridge-stop-race-worker");
+        worker.start();
+        try {
+            handle.cancel();
+        } finally {
+            releaseStop.countDown();
+            joinWorker(worker);
+        }
+        if (failure.get() != null) {
+            throw new AssertionError("stop-race worker failed", failure.get());
+        }
     }
 
     private void runOffMain(Runnable action) {
@@ -569,6 +642,9 @@ class ModernSkriptBridgeTest {
         private final List<LogEntry> entries = new ArrayList<>();
         private int getLogCalls;
         private int stopCalls;
+        private CountDownLatch stopEntered;
+        private CountDownLatch releaseStop;
+        private RuntimeException stopFailure;
 
         private FakeCapture(FakeScheduler scheduler, FakeAccess access) {
             this.scheduler = scheduler;
@@ -582,10 +658,24 @@ class ModernSkriptBridgeTest {
             return new ArrayList<>(entries);
         }
 
+        private void blockStop(CountDownLatch stopEntered, CountDownLatch releaseStop) {
+            this.stopEntered = stopEntered;
+            this.releaseStop = releaseStop;
+        }
+
+        private void failStop(RuntimeException stopFailure) {
+            this.stopFailure = stopFailure;
+        }
+
         @Override
         public void stop() {
             access.record("stop", scheduler);
             stopCalls++;
+            if (stopEntered != null) {
+                stopEntered.countDown();
+                awaitLatch(releaseStop);
+            }
+            if (stopFailure != null) throw stopFailure;
         }
     }
 

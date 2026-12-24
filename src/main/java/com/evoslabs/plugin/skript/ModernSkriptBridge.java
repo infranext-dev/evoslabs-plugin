@@ -248,11 +248,14 @@ final class ModernSkriptBridge implements SkriptBridge {
                 } catch (Throwable failure) {
                     // stopRetentionOnMain records the failure for main cleanup.
                 }
-                return;
             }
-            onLoadTerminatedOnMain();
-            // Also covers termination that was already processed before close.
-            finishOnMain();
+            // Termination may have raced either the stop or its failure exit.
+            // Recheck before allowing close to remain pending for live work.
+            if (loadEnded) {
+                onLoadTerminatedOnMain();
+                // Also covers termination processed before this close.
+                finishOnMain();
+            }
         }
 
         /** Records actual termination on any thread before attempting main work. */
@@ -388,6 +391,7 @@ final class ModernSkriptBridge implements SkriptBridge {
 
             ReloadReport report;
             try {
+                checkRetentionFailure();
                 Collection<LogEntry> entries = new ArrayList<>(handler.getLog());
                 stopRetentionOnMain();
                 // Keep Skript's normal console output visible to server admins.
@@ -417,14 +421,18 @@ final class ModernSkriptBridge implements SkriptBridge {
             completion.complete(report);
         }
 
+        private void checkRetentionFailure() {
+            if (retentionFailure != null) {
+                throw new IllegalStateException("Retention stop previously failed", retentionFailure);
+            }
+        }
+
         /** The only retention-stop path; it is never called off-main. */
         private void stopRetentionOnMain() throws Throwable {
             if (!scheduler.isMainThread()) {
                 throw new IllegalStateException("Retention stop must run on main");
             }
-            if (retentionFailure != null) {
-                throw new IllegalStateException("Retention stop previously failed", retentionFailure);
-            }
+            checkRetentionFailure();
             if (retentionStopStarted.compareAndSet(false, true)) {
                 try {
                     handler.stop();
