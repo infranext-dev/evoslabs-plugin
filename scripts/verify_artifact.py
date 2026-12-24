@@ -4,17 +4,28 @@
 Exit 0 only when the descriptor, bytecode, and packaged classes satisfy the
 approved artifact contract (docs/design/2026-12-24-public-and-1.21-support-design.md):
 
-  - plugin.yml declares api-version "1.21" and softdepend includes Skript
+  - plugin.yml declares top-level api-version "1.21" and softdepend [Skript]
   - com/evoslabs/plugin/EvosLabsPlugin.class has class-file major version 65
     (Java 21), read from bytes 6-7 as big-endian
   - Gson is relocated to com/evoslabs/plugin/libs/gson/Gson.class
   - no bundled com/google/gson/, org/bukkit/, or ch/njol/skript/ entries
     (Paper and Skript are compileOnly and never shaded)
-  - no test-harness classes packaged
+  - no entries under the approved finite test-harness prefix set
 
-Prints one line per failed check. Never prints file contents or credentials.
+Output contract (review round 1 rulings):
+  - One FAIL line per failed check, using fixed check identifiers and
+    approved constants only. Actual descriptor values, descriptor lists,
+    jar entry paths, entry counts, and file contents are never printed.
+  - Descriptor parsing fails closed: only unindented top-level api-version
+    and softdepend fields may pass; nested keys, literal-block content,
+    duplicate target keys, malformed/mismatched quotes, and unsupported
+    list styles are all rejected.
+  - Every member-read failure becomes one sanitized FAIL line with a fixed
+    member label and the exception type name only; no traceback, no
+    exception message, no member contents.
 
 Usage: python3 scripts/verify_artifact.py <plugin-jar>
+Exit codes: 0 = contract satisfied, 1 = any check failed, 2 = usage error.
 """
 
 import re
@@ -34,86 +45,181 @@ FORBIDDEN_PREFIXES = (
     "ch/njol/skript/",  # Skript API is compileOnly, never shaded
 )
 
-TEST_HARNESS_PREFIXES = (
+# Approved finite set of well-known test-harness prefixes (controller ruling,
+# review round 1). This defines the contract; it is not exhaustive
+# test-class detection.
+HARNESS_PREFIXES = (
+    "junit/",
     "org/junit/",
     "org/opentest4j/",
     "org/apiguardian/",
     "org/mockito/",
     "org/mockbukkit/",
     "org/assertj/",
+    "org/testng/",
+    "org/hamcrest/",
 )
 
+TARGET_KEYS = ("api-version", "softdepend")
 
-def descriptor_fields(text):
-    """Extract the api-version scalar and softdepend list from plugin.yml text."""
-    api_version = None
-    softdepend = []
+# A top-level key line: key at column 0, colon immediately after the key,
+# then end-of-line or whitespace before the value. "key:value" (no space)
+# is not a YAML mapping and is ignored, failing closed.
+_KEY_LINE = re.compile(r"^([A-Za-z0-9_.-]+):(?:[ \t]+(.*))?$")
+
+
+def _parse_scalar(raw):
+    """Strictly parse one YAML scalar. Returns (status, value).
+
+    Accepted: matched single/double quotes, or a plain scalar containing no
+    quote characters. Mismatched, unterminated, or embedded quotes are
+    "malformed" (fail closed).
+    """
+    raw = raw.strip()
+    if not raw:
+        return "malformed", None
+    first = raw[0]
+    if first in "\"'":
+        if len(raw) < 2 or raw[-1] != first:
+            return "malformed", None
+        inner = raw[1:-1]
+        if first in inner:
+            return "malformed", None
+        return "ok", inner
+    if raw[-1] in "\"'":
+        return "malformed", None
+    if '"' in raw or "'" in raw:
+        return "malformed", None
+    return "ok", raw
+
+
+def _parse_flow_list(raw):
+    """Parse an inline flow list [a, b] of strict scalars.
+
+    Any other list style (plain scalar, block style, unclosed bracket) is
+    unsupported and returns "malformed" (fail closed toward rejection).
+    """
+    raw = raw.strip()
+    if not (raw.startswith("[") and raw.endswith("]")):
+        return "malformed", None
+    inner = raw[1:-1].strip()
+    if not inner:
+        return "ok", []
+    items = []
+    for part in inner.split(","):
+        status, value = _parse_scalar(part)
+        if status != "ok":
+            return "malformed", None
+        items.append(value)
+    return "ok", items
+
+
+def parse_descriptor(text):
+    """Parse top-level api-version and softdepend from plugin.yml text.
+
+    Only unindented (column-0) key lines are considered; indented lines
+    (nested keys, literal-block content) never satisfy a check. Duplicate
+    target keys fail closed. Returns {key: (status, value)} where status
+    is "ok", "missing", "duplicate", or "malformed".
+    """
+    occurrences = {key: [] for key in TARGET_KEYS}
     for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
+        if not line.strip():
             continue
-        match = re.match(r"^api-version:\s*[\"']?([^\"'\s]+)[\"']?\s*$", stripped)
-        if match:
-            api_version = match.group(1)
-        match = re.match(r"^softdepend:\s*\[(.*)\]\s*$", stripped)
-        if match:
-            softdepend = [
-                part.strip().strip("\"'")
-                for part in match.group(1).split(",")
-                if part.strip()
-            ]
-    return api_version, softdepend
+        if line[0] in " \t":
+            continue  # nested key or block-scalar content: not top-level
+        stripped = line.strip()
+        if stripped.startswith("#") or stripped in ("---", "..."):
+            continue
+        match = _KEY_LINE.match(line)
+        if not match:
+            continue
+        key, rest = match.group(1), match.group(2) or ""
+        if key in occurrences:
+            occurrences[key].append(rest)
+
+    result = {}
+    for key, rests in occurrences.items():
+        if not rests:
+            result[key] = ("missing", None)
+        elif len(rests) > 1:
+            result[key] = ("duplicate", None)
+        elif key == "softdepend":
+            result[key] = _parse_flow_list(rests[0])
+        else:
+            result[key] = _parse_scalar(rests[0])
+    return result
+
+
+def _read_member(jar, name, failures):
+    """Read one jar member, or record one sanitized FAIL line and return None.
+
+    Any read failure (BadZipFile, RuntimeError, NotImplementedError, ...)
+    is reported with the fixed member label and exception type name only.
+    """
+    try:
+        return jar.read(name)
+    except Exception as exc:
+        failures.append(
+            "unreadable-member member=%s error=%s" % (name, type(exc).__name__)
+        )
+        return None
 
 
 def verify_jar(path):
-    """Return one line per failed check; an empty list means the jar passes."""
+    """Return one sanitized line per failed check; an empty list means pass.
+
+    Lines carry fixed check identifiers and approved constants only: never
+    actual descriptor values, lists, entry paths, counts, or contents.
+    """
     try:
         jar = zipfile.ZipFile(path)
-    except (OSError, zipfile.BadZipFile) as exc:
-        return ["cannot open jar (%s)" % type(exc).__name__]
+    except Exception as exc:
+        return ["unreadable-jar error=%s" % type(exc).__name__]
     with jar:
-        names = jar.namelist()
+        try:
+            names = jar.namelist()
+        except Exception as exc:
+            return ["unreadable-jar error=%s" % type(exc).__name__]
         failures = []
 
+        # --- descriptor: plugin.yml ---
         if "plugin.yml" not in names:
-            failures.append("missing plugin.yml descriptor")
+            failures.append("missing-member member=plugin.yml")
         else:
-            text = jar.read("plugin.yml").decode("utf-8", "replace")
-            api_version, softdepend = descriptor_fields(text)
-            if api_version != EXPECTED_API_VERSION:
-                failures.append(
-                    "plugin.yml api-version %r (expected %r)"
-                    % (api_version, EXPECTED_API_VERSION)
-                )
-            if REQUIRED_SOFTDEPEND not in softdepend:
-                failures.append(
-                    "plugin.yml softdepend %r (expected to include %r)"
-                    % (softdepend, REQUIRED_SOFTDEPEND)
-                )
+            raw = _read_member(jar, "plugin.yml", failures)
+            if raw is not None:
+                fields = parse_descriptor(raw.decode("utf-8", "replace"))
+                status, value = fields["api-version"]
+                if status != "ok" or value != EXPECTED_API_VERSION:
+                    failures.append('api-version expected="1.21"')
+                status, items = fields["softdepend"]
+                if status != "ok" or REQUIRED_SOFTDEPEND not in (items or []):
+                    failures.append("softdepend expected=[Skript]")
 
+        # --- bytecode: main class major version ---
         if MAIN_CLASS not in names:
-            failures.append("missing main class " + MAIN_CLASS)
+            failures.append("missing-member member=%s" % MAIN_CLASS)
         else:
-            data = jar.read(MAIN_CLASS)
-            if len(data) < 8 or data[:4] != CLASS_MAGIC:
-                failures.append(MAIN_CLASS + " is not a valid class file")
-            else:
-                major = int.from_bytes(data[6:8], "big")
+            data = _read_member(jar, MAIN_CLASS, failures)
+            if data is not None:
+                major = None
+                if len(data) >= 8 and data[:4] == CLASS_MAGIC:
+                    major = int.from_bytes(data[6:8], "big")
                 if major != EXPECTED_CLASS_MAJOR:
-                    failures.append(
-                        "class major %d in %s (expected %d)"
-                        % (major, MAIN_CLASS, EXPECTED_CLASS_MAJOR)
-                    )
+                    failures.append("class-major expected=65")
 
+        # --- relocated Gson ---
         if RELOCATED_GSON_CLASS not in names:
-            failures.append("missing relocated Gson class " + RELOCATED_GSON_CLASS)
+            failures.append("relocated-gson expected=%s" % RELOCATED_GSON_CLASS)
 
-        for prefix in FORBIDDEN_PREFIXES + TEST_HARNESS_PREFIXES:
-            count = sum(1 for name in names if name.startswith(prefix))
-            if count:
-                failures.append(
-                    "forbidden packaged entries under %s (%d found)" % (prefix, count)
-                )
+        # --- packaged entry names (fixed approved prefixes only) ---
+        for prefix in FORBIDDEN_PREFIXES:
+            if any(name.startswith(prefix) for name in names):
+                failures.append("forbidden-entries prefix=%s" % prefix)
+        for prefix in HARNESS_PREFIXES:
+            if any(name.startswith(prefix) for name in names):
+                failures.append("harness-entries prefix=%s" % prefix)
 
     return failures
 
