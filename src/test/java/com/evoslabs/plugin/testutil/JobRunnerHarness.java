@@ -32,6 +32,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import java.util.logging.Logger;
 
 /**
@@ -425,6 +426,14 @@ public final class JobRunnerHarness {
         scheduler.submitThenThrowAsync(value);
     }
 
+    public void submitThenThrowMainLater(boolean value) {
+        scheduler.submitThenThrowMainLater(value);
+    }
+
+    public void submitThenThrowAsyncLater(boolean value) {
+        scheduler.submitThenThrowAsyncLater(value);
+    }
+
     public int rejections() {
         return scheduler.rejections();
     }
@@ -588,6 +597,7 @@ public final class JobRunnerHarness {
         private volatile RuntimeException reloadFailure;
         private volatile RuntimeException loadedFailure;
         private final AtomicReference<LatchControl> cancelBlock = new AtomicReference<>();
+        private volatile TrackingReloadHandle trackingHandle;
 
         private TrackingSkriptBridge(Path root, boolean modern, HarnessScheduler scheduler) {
             super(root, modern);
@@ -608,23 +618,61 @@ public final class JobRunnerHarness {
             if (!scheduler.isMainThread()) offMainCalls.add("reload");
             if (reloadFailure != null) throw reloadFailure;
             ReloadHandle delegate = super.reload(request);
-            return new ReloadHandle() {
-                @Override
-                public CompletableFuture<ReloadReport> completion() {
-                    return delegate.completion();
-                }
+            TrackingReloadHandle handle = new TrackingReloadHandle(delegate);
+            trackingHandle = handle;
+            return handle;
+        }
 
-                @Override
-                public void cancel() {
-                    cancelMainFlags.add(scheduler.isMainThread());
-                    LatchControl control = cancelBlock.getAndSet(null);
-                    if (control != null) {
-                        control.entered().countDown();
-                        awaitLatch(control.release());
-                    }
-                    delegate.cancel();
+        private final class TrackingReloadHandle implements ReloadHandle {
+            private final ReloadHandle delegate;
+            private final ReportFailureFuture completion = new ReportFailureFuture();
+
+            private TrackingReloadHandle(ReloadHandle delegate) {
+                this.delegate = delegate;
+                delegate.completion().whenComplete((report, failure) -> {
+                    if (failure == null) completion.complete(report);
+                    else completion.completeExceptionally(failure);
+                });
+            }
+
+            @Override
+            public CompletableFuture<ReloadReport> completion() {
+                return completion;
+            }
+
+            @Override
+            public void cancel() {
+                cancelMainFlags.add(scheduler.isMainThread());
+                LatchControl control = cancelBlock.getAndSet(null);
+                if (control != null) {
+                    control.entered().countDown();
+                    awaitLatch(control.release());
                 }
-            };
+                delegate.cancel();
+            }
+
+            private void completeExceptionally(ReloadReport report, Throwable failure) {
+                completion.completeExceptionally(report, failure);
+            }
+        }
+
+        /** A future that can supply both an exceptional failure and its report. */
+        private static final class ReportFailureFuture
+                extends CompletableFuture<SkriptBridge.ReloadReport> {
+            private volatile SkriptBridge.ReloadReport failureReport;
+
+            @Override
+            public CompletableFuture<SkriptBridge.ReloadReport> whenComplete(
+                    BiConsumer<? super SkriptBridge.ReloadReport, ? super Throwable> action
+            ) {
+                return super.whenComplete((report, failure) ->
+                        action.accept(failure == null ? report : failureReport, failure));
+            }
+
+            private void completeExceptionally(SkriptBridge.ReloadReport report, Throwable failure) {
+                failureReport = report;
+                super.completeExceptionally(failure);
+            }
         }
 
         @Override
@@ -659,6 +707,12 @@ public final class JobRunnerHarness {
 
         public void blockNextCancel(CountDownLatch entered, CountDownLatch release) {
             cancelBlock.set(new LatchControl(entered, release));
+        }
+
+        public void completeReloadWithFailure(SkriptBridge.ReloadReport report, Throwable failure) {
+            TrackingReloadHandle handle = trackingHandle;
+            if (handle == null) throw new AssertionError("no reload handle exists");
+            handle.completeExceptionally(report, failure);
         }
     }
 
@@ -781,6 +835,8 @@ public final class JobRunnerHarness {
         private volatile boolean rejectAsyncLater;
         private volatile boolean submitThenThrowMain;
         private volatile boolean submitThenThrowAsync;
+        private volatile boolean submitThenThrowMainLater;
+        private volatile boolean submitThenThrowAsyncLater;
         private final AtomicInteger rejectionCount = new AtomicInteger();
         private final AtomicReference<LatchControl> beforeMainSubmission = new AtomicReference<>();
         private final AtomicReference<LatchControl> afterMainSubmission = new AtomicReference<>();
@@ -815,13 +871,17 @@ public final class JobRunnerHarness {
         @Override
         public Handle runOnMainLater(Runnable task, long delayMs) {
             if (rejectMainLater) throw rejection();
-            return schedule(task, delayMs, true);
+            Handle handle = schedule(task, delayMs, true);
+            if (submitThenThrowMainLater) throw rejection();
+            return handle;
         }
 
         @Override
         public Handle runAsyncLater(Runnable task, long delayMs) {
             if (rejectAsyncLater) throw rejection();
-            return schedule(task, delayMs, false);
+            Handle handle = schedule(task, delayMs, false);
+            if (submitThenThrowAsyncLater) throw rejection();
+            return handle;
         }
 
         @Override
@@ -958,6 +1018,13 @@ public final class JobRunnerHarness {
             }
         }
 
+        /** Cancel every pending async task, including future delayed work. */
+        public synchronized void cancelPendingAsyncTasks() {
+            for (ScheduledTask task : tasks) {
+                if (!task.main && !task.done && !task.cancelled) task.cancel();
+            }
+        }
+
         public List<Throwable> taskFailures() {
             return List.copyOf(failures);
         }
@@ -992,6 +1059,14 @@ public final class JobRunnerHarness {
 
         public void submitThenThrowAsync(boolean value) {
             submitThenThrowAsync = value;
+        }
+
+        public void submitThenThrowMainLater(boolean value) {
+            submitThenThrowMainLater = value;
+        }
+
+        public void submitThenThrowAsyncLater(boolean value) {
+            submitThenThrowAsyncLater = value;
         }
 
         public int rejections() {

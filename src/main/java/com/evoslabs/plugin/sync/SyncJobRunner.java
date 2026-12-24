@@ -236,7 +236,8 @@ public final class SyncJobRunner implements JobRunner {
 
     private void activate(JobContext context) {
         synchronized (context.lock) {
-            if (context.terminal.get() || context.phase != Phase.SCHEDULED) return;
+            if (context.terminal.get() || context.phase != Phase.SCHEDULED
+                    || context.deferredTerminal != null) return;
             if (!context.claimCaptureComplete) return;
             context.startedAt = clock.millis();
             long timeout = DEFAULT_TIMEOUT_MS;
@@ -268,7 +269,7 @@ public final class SyncJobRunner implements JobRunner {
             // Submission failure is not evidence that the deadline elapsed.
             // Preserve the scheduler/preparation failure through the same
             // terminal arbitration; actual deadline checks still call onTimeout.
-            execution.runIfFirst(() -> failPreparation(context, rejection));
+            runRejection(() -> failPreparation(context, rejection));
         }
     }
 
@@ -471,7 +472,8 @@ public final class SyncJobRunner implements JobRunner {
         boolean finishClosed = false;
         boolean finishTimeout = false;
         synchronized (context.lock) {
-            if (context.terminal.get() || context.phase != Phase.SCHEDULED) {
+            if (context.terminal.get() || context.phase != Phase.SCHEDULED
+                    || context.deferredTerminal != null) {
                 // In particular, a duplicate start callback must not manufacture
                 // a timeout after another callback already started healthy work.
                 ignoreStart = true;
@@ -584,7 +586,7 @@ public final class SyncJobRunner implements JobRunner {
         } catch (RuntimeException rejection) {
             // Never turn a timeout into main-shutdown cancellation or an early
             // result. A later main close can retry with main semantics.
-            execution.runIfFirst(() -> recordDeferredFailure(context, rejection));
+            runRejection(() -> recordDeferredFailure(context, rejection));
         }
     }
 
@@ -628,7 +630,7 @@ public final class SyncJobRunner implements JobRunner {
             if (scheduler.isMainThread()) {
                 execution.run();
             } else {
-                execution.runIfFirst(() -> rejectCompletionOffMain(context, rejection));
+                runRejection(() -> rejectCompletionOffMain(context, rejection));
             }
         }
     }
@@ -666,10 +668,8 @@ public final class SyncJobRunner implements JobRunner {
             Throwable failure = context.deferredFailure != null
                     ? context.deferredFailure
                     : context.completionFailure;
-            if (failure != null) {
-                diagnostics.add(new SkriptBridge.Diagnostic(
-                        null, null, "error", "Skript reload failed: " + describe(failure)));
-            }
+            // finishOnce appends every distinct direct/deferred terminal failure
+            // after result construction, where wire-cap priority is assigned.
             ApiTypes.SyncResult result;
             if (context.plan == null || context.snapshot == null) {
                 result = failureResult(context, failure == null
@@ -780,20 +780,19 @@ public final class SyncJobRunner implements JobRunner {
             boolean updateState
     ) {
         boolean deferLiveReload = false;
-        boolean deferClose = false;
+        boolean deferPreparation = false;
         boolean started = false;
         Throwable deferredFailure = null;
         synchronized (context.lock) {
             if (context.terminal.get() || context.phase == Phase.TERMINATED) return;
-            if (context.closeRequested
-                    && context.phase == Phase.SCHEDULED
+            if (context.phase == Phase.SCHEDULED
                     && context.preparationInFlight > 0) {
-                // Preserve the first complete request. Later exits may race the
-                // drain, but cannot replace its result/report/updateState flag.
+                // Every terminal path preserves its first complete request while
+                // accepted preparation drains. Later exits cannot replace it.
                 if (context.deferredTerminal == null) {
                     context.deferredTerminal = new TerminalRequest(result, report, updateState);
                 }
-                deferClose = true;
+                deferPreparation = true;
             } else if (context.phase == Phase.STARTED
                     && context.completionTask == null
                     && !(context.startCallFinished && context.handle == null)) {
@@ -825,22 +824,22 @@ public final class SyncJobRunner implements JobRunner {
                 deferredFailure = context.deferredFailure;
             }
         }
-        if (deferClose) return;
+        if (deferPreparation) return;
         if (deferLiveReload) {
             cancelHandleOffMain(context);
             return;
         }
 
         if (result == null) result = failureResult(context, "The sync job failed");
-        String terminalFailureMessage = null;
-        if (deferredFailure != null && started) {
-            String message = "Skript reload failed: " + describe(deferredFailure);
-            terminalFailureMessage = message;
+        List<String> terminalFailureMessages = started
+                ? failureMessages(context, deferredFailure)
+                : List.of();
+        for (String message : terminalFailureMessages) {
             if (!hasErrorMessage(result, message)) {
                 result.errors.add(new ApiTypes.Diagnostic(null, null, "error", message));
             }
-            context.updateStateOnFinalize = false;
         }
+        if (!terminalFailureMessages.isEmpty()) context.updateStateOnFinalize = false;
         if (context.timedOut.get() && context.timeoutDiagnosticAdded.compareAndSet(false, true)) {
             if (!hasTimeoutDiagnostic(result)) {
                 result.errors.add(new ApiTypes.Diagnostic(null, null, "error", TIMEOUT_MESSAGE));
@@ -851,7 +850,7 @@ public final class SyncJobRunner implements JobRunner {
         // wire payload is truncated. updateState must not recompute clean
         // paths from only the first 200 diagnostics.
         context.finalErrorSummary = ErrorSummary.from(result.errors);
-        boundDiagnostics(result, terminalFailureMessage, context.timedOut.get());
+        boundDiagnostics(result, terminalFailureMessages, context.timedOut.get());
         context.finalResult = result;
         context.finalReport = report;
         submitFinalizer(context);
@@ -1021,7 +1020,7 @@ public final class SyncJobRunner implements JobRunner {
             PluginScheduler.Handle handle = scheduler.runOnMain(execution);
             track(context, handle, false);
         } catch (RuntimeException rejection) {
-            execution.runIfFirst(() -> onCloseSubmissionRejected(context, rejection));
+            runRejection(() -> onCloseSubmissionRejected(context, rejection));
         }
     }
 
@@ -1247,6 +1246,17 @@ public final class SyncJobRunner implements JobRunner {
         return false;
     }
 
+    private static List<String> failureMessages(JobContext context, Throwable deferredFailure) {
+        Set<String> messages = new LinkedHashSet<>();
+        if (context.completionFailure != null) {
+            messages.add("Skript reload failed: " + describe(context.completionFailure));
+        }
+        if (deferredFailure != null) {
+            messages.add("Skript reload failed: " + describe(deferredFailure));
+        }
+        return List.copyOf(messages);
+    }
+
     private static boolean hasTimeoutDiagnostic(ApiTypes.SyncResult result) {
         for (ApiTypes.Diagnostic diagnostic : result.errors) {
             if (isTimeoutDiagnostic(diagnostic)) return true;
@@ -1264,35 +1274,37 @@ public final class SyncJobRunner implements JobRunner {
 
     private static void boundDiagnostics(
             ApiTypes.SyncResult result,
-            String terminalFailureMessage,
+            List<String> terminalFailureMessages,
             boolean timedOut
     ) {
-        // Bound the payload; the backend document has a 1 MB cap. Terminal
-        // diagnostics reserve slots so truncation cannot erase the reason for
-        // the terminal transition. ErrorSummary was already captured in full.
+        // Bound the payload; the backend document has a 1 MB cap. Every direct
+        // completion/deferred failure and timeout reserves a slot so truncation
+        // cannot erase a terminal reason. ErrorSummary was captured in full.
         if (result.errors.size() > 200) {
-            ApiTypes.Diagnostic deferred = null;
-            ApiTypes.Diagnostic timeout = null;
-            for (ApiTypes.Diagnostic diagnostic : result.errors) {
-                if (deferred == null && terminalFailureMessage != null
-                        && terminalFailureMessage.equals(diagnostic.message)) {
-                    deferred = diagnostic;
-                }
-                if (timeout == null && timedOut && isTimeoutDiagnostic(diagnostic)) {
-                    timeout = diagnostic;
+            List<ApiTypes.Diagnostic> terminal = new ArrayList<>();
+            for (String message : terminalFailureMessages) {
+                for (ApiTypes.Diagnostic diagnostic : result.errors) {
+                    if (message.equals(diagnostic.message)) {
+                        terminal.add(diagnostic);
+                        break;
+                    }
                 }
             }
-            List<ApiTypes.Diagnostic> terminal = new ArrayList<>();
-            if (deferred != null) terminal.add(deferred);
-            if (timeout != null && timeout != deferred) terminal.add(timeout);
+            if (timedOut) {
+                for (ApiTypes.Diagnostic diagnostic : result.errors) {
+                    if (isTimeoutDiagnostic(diagnostic) && !terminal.contains(diagnostic)) {
+                        terminal.add(diagnostic);
+                        break;
+                    }
+                }
+            }
             if (terminal.isEmpty()) {
                 result.errors = new ArrayList<>(result.errors.subList(0, 200));
             } else {
                 List<ApiTypes.Diagnostic> ordinary = new ArrayList<>();
                 for (ApiTypes.Diagnostic diagnostic : result.errors) {
-                    boolean terminalDeferred = terminalFailureMessage != null
-                            && terminalFailureMessage.equals(diagnostic.message);
-                    if (!terminalDeferred && !(timedOut && isTimeoutDiagnostic(diagnostic))) {
+                    boolean terminalFailure = terminalFailureMessages.contains(diagnostic.message);
+                    if (!terminalFailure && !(timedOut && isTimeoutDiagnostic(diagnostic))) {
                         ordinary.add(diagnostic);
                     }
                 }
@@ -1308,7 +1320,7 @@ public final class SyncJobRunner implements JobRunner {
 
     // ── helpers ──────────────────────────────────────────────────────
 
-    /** Shares one execution arbitration between a queued task and its fallback. */
+    /** Once-only arbitration for one actual callback or one rejection handler. */
     private static final class ExecutionClaim implements Runnable {
         private final Runnable task;
         private final AtomicBoolean claimed = new AtomicBoolean();
@@ -1327,11 +1339,17 @@ public final class SyncJobRunner implements JobRunner {
         }
     }
 
+    /** Rejection handling never consumes the actual callback's execution claim. */
+    private static void runRejection(Runnable handler) {
+        new ExecutionClaim(handler).run();
+    }
+
     /** Tracks the complete callback, including snapshot/files/fileSyncer I/O. */
     private void runPreparation(JobContext context, Runnable callback) {
         synchronized (context.lock) {
             if (context.terminal.get() || context.phase != Phase.SCHEDULED
-                    || context.closeRequested || closed.get()) {
+                    || context.closeRequested || closed.get() || context.timedOut.get()
+                    || context.deferredTerminal != null) {
                 return;
             }
             context.preparationInFlight++;
@@ -1349,11 +1367,10 @@ public final class SyncJobRunner implements JobRunner {
         synchronized (context.lock) {
             if (context.preparationInFlight > 0) context.preparationInFlight--;
             if (context.preparationInFlight == 0
-                    && context.closeRequested
                     && !context.terminal.get()
                     && context.phase == Phase.SCHEDULED) {
                 retry = context.deferredTerminal;
-                failClose = retry == null;
+                failClose = context.closeRequested && retry == null;
             }
         }
         if (retry == null && !failClose) return;
@@ -1376,7 +1393,8 @@ public final class SyncJobRunner implements JobRunner {
 
     private boolean preparationActive(JobContext context) {
         if (context.terminal.get() || context.phase != Phase.SCHEDULED
-                || closed.get() || context.timedOut.get()) return false;
+                || closed.get() || context.timedOut.get()
+                || context.deferredTerminal != null) return false;
         if (deadlineReached(context)) {
             onTimeout(context);
             return false;
@@ -1389,6 +1407,7 @@ public final class SyncJobRunner implements JobRunner {
                 && context.phase == Phase.SCHEDULED
                 && !closed.get()
                 && !context.timedOut.get()
+                && context.deferredTerminal == null
                 && !deadlineReached(context);
     }
 
@@ -1397,7 +1416,7 @@ public final class SyncJobRunner implements JobRunner {
     }
 
     private void submitMain(JobContext context, Runnable task, boolean cancelOnClose) {
-        if (context.terminal.get()) return;
+        if (context.terminal.get() || context.deferredTerminal != null) return;
         if (closed.get() && context.phase == Phase.SCHEDULED) {
             failNotStarted(context);
             return;
@@ -1410,15 +1429,16 @@ public final class SyncJobRunner implements JobRunner {
             if (scheduler.isMainThread()) {
                 execution.run();
             } else {
-                // Main-only work never moves to this worker. The failure fallback
-                // and any queued callback share the same once-only claim.
-                execution.runIfFirst(() -> failPreparation(context, rejection));
+                // Main-only work never moves to this worker. Rejection handling
+                // is independent, so a queued main callback remains eligible
+                // unless terminal arbitration has already finished the job.
+                runRejection(() -> failPreparation(context, rejection));
             }
         }
     }
 
     private void submitAsync(JobContext context, Runnable task, boolean cancelOnClose) {
-        if (context.terminal.get()) return;
+        if (context.terminal.get() || context.deferredTerminal != null) return;
         if (closed.get() && context.phase == Phase.SCHEDULED) {
             failNotStarted(context);
             return;
@@ -1434,7 +1454,7 @@ public final class SyncJobRunner implements JobRunner {
             } else {
                 // Never move HTTP/file preparation onto the server thread just
                 // because async submission was rejected.
-                execution.runIfFirst(() -> failPreparation(context, rejection));
+                runRejection(() -> failPreparation(context, rejection));
             }
         }
     }
@@ -1537,7 +1557,7 @@ public final class SyncJobRunner implements JobRunner {
         }
     }
 
-    /** First terminal request retained while close drains accepted callbacks. */
+    /** First terminal request retained while accepted preparation drains. */
     private record TerminalRequest(
             ApiTypes.SyncResult result,
             SkriptBridge.ReloadReport report,
@@ -1591,8 +1611,9 @@ public final class SyncJobRunner implements JobRunner {
         /* Guarded by lock. */
         // The initial slot is the accepted claim's fingerprint capture.
         int preparationInFlight = 1;
-        TerminalRequest deferredTerminal;
 
+        // Written under lock; volatile for late-callback suppression checks.
+        volatile TerminalRequest deferredTerminal;
         volatile boolean claimCaptureComplete;
         volatile Phase phase = Phase.SCHEDULED;
         volatile long startedAt;

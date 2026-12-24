@@ -1084,7 +1084,7 @@ class SyncJobRunnerTest {
     }
 
     @Test
-    void timeoutBeforeStartLatePreparationDoesNotPostAgain() throws Exception {
+    void timeoutBeforeStartDrainsPreparationBeforePosting() throws Exception {
         JobRunnerHarness h = new JobRunnerHarness(temp);
         saveInitialState(h);
         h.claimJob("job-1");
@@ -1092,25 +1092,234 @@ class SyncJobRunnerTest {
         CountDownLatch entered = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
         h.api().blockSnapshot(entered, release);
-        Thread preparationWorker = new Thread(h.scheduler()::runAsyncTasks, "timeout-unwind-preparation");
+        Thread preparationWorker = new Thread(h.scheduler()::runAsyncTasks, "timeout-drain-preparation");
         preparationWorker.start();
         assertTrue(entered.await(5, TimeUnit.SECONDS));
         h.advanceTime(60_001L);
-        Thread timeoutWorker = new Thread(h.scheduler()::runAsyncTasks, "timeout-before-start-unwind");
+        Thread timeoutWorker = new Thread(h.scheduler()::runAsyncTasks, "timeout-before-start-drain");
         timeoutWorker.start();
         joinWorker(timeoutWorker);
 
-        // Approved boundary characterization: non-close timeout need not wait
-        // for the blocked I/O callback to unwind before its single finalizer.
-        assertEquals(1, h.postedResults().size());
+        int postsBeforeRelease = h.postedResults().size();
+        boolean runningBeforeRelease = h.runner().isRunning();
         release.countDown();
         joinWorker(preparationWorker);
         h.runDueTasksConcurrently();
 
-        assertEquals(1, h.postedResults().size(), "late preparation posted a duplicate result");
+        assertEquals(0, postsBeforeRelease, "timeout posted before preparation drained");
+        assertTrue(runningBeforeRelease, "timeout cleared running before preparation drained");
+        assertEquals(1, h.postedResults().size(), "late preparation posted zero or duplicate results");
         assertEquals(1, timeoutDiagnostics(h.postedResults().get(0)));
+        assertFalse(h.runner().isRunning(), "running did not clear in the terminal finalizer path");
         assertTrue(h.bridge().loadedMainFlags().isEmpty(), "late preparation submitted main work");
         assertEquals("old", h.stateStore().load().file(JobRunnerHarness.SCRIPT).writtenHash);
+        h.assertNoTaskFailures();
+    }
+
+    @Test
+    void queueThenThrowCloseKeepsMainCancellationEligible() throws Exception {
+        JobRunnerHarness h = new JobRunnerHarness(temp);
+        h.startJob();
+        h.submitThenThrowMain(true);
+        AtomicReference<CompletableFuture<Void>> closeReference = new AtomicReference<>();
+        AtomicReference<Throwable> closeFailure = new AtomicReference<>();
+        Thread closeWorker = new Thread(() -> {
+            try {
+                closeReference.set(h.closeRunner());
+            } catch (Throwable throwable) {
+                closeFailure.set(throwable);
+            }
+        }, "queue-throw-live-close");
+        closeWorker.start();
+        joinWorker(closeWorker);
+        if (closeFailure.get() != null) throw new AssertionError(closeFailure.get());
+        h.submitThenThrowMain(false);
+        assertEquals(0, h.postedResults().size());
+        assertFalse(closeReference.get().isDone());
+
+        h.runMainTasks();
+        List<Boolean> afterQueuedClose = List.copyOf(h.bridge().cancelMainFlags());
+        CompletableFuture<Void> repeated = h.closeRunner();
+        List<Boolean> afterRepeatedClose = List.copyOf(h.bridge().cancelMainFlags());
+        assertSame(closeReference.get(), repeated);
+
+        h.completeReloadSuccessfully();
+        h.runMainTasks();
+        h.runAsyncWorkerWithMainDrain();
+        h.runDueTasksConcurrently();
+        closeReference.get().get(5, TimeUnit.SECONDS);
+
+        assertEquals(List.of(true), afterQueuedClose,
+                "rejection fallback suppressed the queued main-shutdown cancellation");
+        assertEquals(List.of(true, true), afterRepeatedClose,
+                "repeated close did not retry main-shutdown cancellation");
+        assertEquals(1, h.postedResults().size());
+        assertFalse(h.runner().isRunning());
+        h.assertNoTaskFailures();
+    }
+
+    @Test
+    void queueThenThrowCooperativeCancelStillRunsOffMain() throws Exception {
+        JobRunnerHarness h = new JobRunnerHarness(temp);
+        h.startJob();
+        Object context = activeContext(h);
+        h.advanceTime(60_001L);
+        h.submitThenThrowAsync(true);
+        invokeOnTimeout(h, context);
+        h.submitThenThrowAsync(false);
+
+        h.runAsyncWorkerWithMainDrain();
+        List<Boolean> cancelThreads = List.copyOf(h.bridge().cancelMainFlags());
+        h.completeReloadSuccessfully();
+        h.runMainTasks();
+        h.runAsyncWorkerWithMainDrain();
+        h.runDueTasksConcurrently();
+
+        assertEquals(List.of(false), cancelThreads,
+                "rejection fallback suppressed queued cooperative cancellation");
+        assertEquals(List.of(true), h.bridge().reloadMainFlags());
+        assertEquals(1, h.postedResults().size());
+        assertEquals(1, timeoutDiagnostics(h.postedResults().get(0)));
+        assertEquals(1, h.rejections());
+        assertFalse(h.runner().isRunning());
+        h.assertNoTaskFailures();
+    }
+
+    @Test
+    void queueThenThrowTimeoutSchedulingKeepsQueuedTimeoutEligible() throws Exception {
+        JobRunnerHarness h = new JobRunnerHarness(temp);
+        h.claimJob("job-1");
+        h.runMainTasks();
+        Object context = activeContext(h);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        h.api().blockSnapshot(entered, release);
+        Thread preparationWorker = new Thread(h.scheduler()::runAsyncTasks, "timeout-submission-preparation");
+        preparationWorker.start();
+        assertTrue(entered.await(5, TimeUnit.SECONDS));
+        h.scheduler().cancelPendingAsyncTasks();
+        h.submitThenThrowAsyncLater(true);
+        invokeScheduleTimeout(h, context);
+        h.submitThenThrowAsyncLater(false);
+        h.advanceTime(60_001L);
+        Thread timeoutWorker = new Thread(h.scheduler()::runAsyncTasks, "queued-timeout-submission");
+        timeoutWorker.start();
+        joinWorker(timeoutWorker);
+
+        int postsBeforeRelease = h.postedResults().size();
+        boolean runningBeforeRelease = h.runner().isRunning();
+        release.countDown();
+        joinWorker(preparationWorker);
+        h.runDueTasksConcurrently();
+
+        assertEquals(0, postsBeforeRelease, "timeout submission fallback posted before drain");
+        assertTrue(runningBeforeRelease, "timeout submission fallback cleared running before drain");
+        assertEquals(1, h.postedResults().size());
+        ApiTypes.SyncResult result = h.postedResults().get(0);
+        assertEquals(1, timeoutDiagnostics(result), "queued timeout callback was suppressed");
+        assertTrue(result.errors.stream()
+                        .anyMatch(diagnostic -> diagnostic.message.contains("scheduler rejected task")),
+                "first scheduler-failure request was not preserved");
+        assertEquals(1, h.rejections());
+        assertTrue(h.bridge().loadedMainFlags().isEmpty());
+        assertFalse(h.runner().isRunning());
+        h.assertNoTaskFailures();
+    }
+
+    @Test
+    void queueThenThrowLegacyDelayedCompletionPostsOnce() throws Exception {
+        JobRunnerHarness h = new JobRunnerHarness(temp, 60_000L, 5_000L, false);
+        h.submitThenThrowMainLater(true);
+        h.startJob();
+        h.submitThenThrowMainLater(false);
+        h.advanceTime(5_000L);
+        h.runDueTasksConcurrently();
+        h.runDueTasksConcurrently();
+
+        assertEquals(1, h.postedResults().size());
+        assertTrue(h.postedResults().get(0).ok);
+        assertEquals(1, h.rejections());
+        assertFalse(h.runner().isRunning());
+        h.assertNoTaskFailures();
+    }
+
+    @Test
+    void completionFailureDiagnosticSurvivesWireCap() throws Exception {
+        JobRunnerHarness h = new JobRunnerHarness(temp);
+        saveInitialState(h);
+        h.startJob();
+        List<SkriptBridge.Diagnostic> diagnostics = new ArrayList<>();
+        for (int i = 0; i < 200; i++) {
+            diagnostics.add(new SkriptBridge.Diagnostic("other.sk", i, "error", "other-" + i));
+        }
+
+        h.bridge().completeReloadWithFailure(
+                report(diagnostics), new IllegalStateException("completion-boom"));
+        h.runMainTasks();
+        h.runAsyncWorkerWithMainDrain();
+        h.runDueTasksConcurrently();
+
+        assertEquals(1, h.postedResults().size());
+        ApiTypes.SyncResult result = h.postedResults().get(0);
+        assertEquals(200, result.errors.size());
+        long completionFailures = result.errors.stream()
+                .filter(diagnostic -> diagnostic.message.equals(
+                        "Skript reload failed: IllegalStateException: completion-boom"))
+                .count();
+        assertEquals(1, completionFailures, "wire cap chopped the genuine completion failure");
+        assertEquals(0, timeoutDiagnostics(result));
+        SyncState.FileState file = h.stateStore().load().file(JobRunnerHarness.SCRIPT);
+        assertEquals("old", file.writtenHash);
+        assertEquals("old", file.loadedHash);
+        assertEquals("loaded", file.status);
+        h.assertNoTaskFailures();
+    }
+
+    @Test
+    void completionDeferredAndTimeoutDiagnosticsSurviveWireCap() throws Exception {
+        JobRunnerHarness h = new JobRunnerHarness(temp);
+        saveInitialState(h);
+        h.startJob();
+        h.advanceTime(60_001L);
+        h.runDueTasksConcurrently();
+        h.rejectMain(true);
+        AtomicReference<CompletableFuture<Void>> closeReference = new AtomicReference<>();
+        Thread closeWorker = new Thread(
+                () -> closeReference.set(h.closeRunner()), "completion-cap-close");
+        closeWorker.start();
+        joinWorker(closeWorker);
+        h.rejectMain(false);
+        assertEquals(0, h.postedResults().size());
+        List<SkriptBridge.Diagnostic> diagnostics = new ArrayList<>();
+        for (int i = 0; i < 200; i++) {
+            diagnostics.add(new SkriptBridge.Diagnostic("other.sk", i, "error", "other-" + i));
+        }
+
+        h.bridge().completeReloadWithFailure(
+                report(diagnostics), new IllegalStateException("completion-boom"));
+        h.runMainTasks();
+        h.runAsyncWorkerWithMainDrain();
+        h.runDueTasksConcurrently();
+        closeReference.get().get(5, TimeUnit.SECONDS);
+
+        assertEquals(1, h.postedResults().size());
+        ApiTypes.SyncResult result = h.postedResults().get(0);
+        assertEquals(200, result.errors.size());
+        long completionFailures = result.errors.stream()
+                .filter(diagnostic -> diagnostic.message.equals(
+                        "Skript reload failed: IllegalStateException: completion-boom"))
+                .count();
+        long deferredFailures = result.errors.stream()
+                .filter(diagnostic -> diagnostic.message.contains("Skript reload failed"))
+                .filter(diagnostic -> diagnostic.message.contains("scheduler rejected task"))
+                .count();
+        assertEquals(1, completionFailures, "genuine completion failure was lost beside deferred/timeout");
+        assertEquals(1, deferredFailures, "deferred failure was lost beside completion/timeout");
+        assertEquals(1, timeoutDiagnostics(result), "timeout was lost beside completion/deferred");
+        SyncState.FileState file = h.stateStore().load().file(JobRunnerHarness.SCRIPT);
+        assertEquals("old", file.writtenHash);
+        assertEquals("old", file.loadedHash);
+        assertEquals("loaded", file.status);
         h.assertNoTaskFailures();
     }
 
@@ -1155,6 +1364,16 @@ class SyncJobRunnerTest {
 
     private static void invokePrepareHttp(JobRunnerHarness h, Object context) {
         invokeRunner(h, "prepareHttp",
+                new Class<?>[]{context.getClass()}, new Object[]{context});
+    }
+
+    private static void invokeOnTimeout(JobRunnerHarness h, Object context) {
+        invokeRunner(h, "onTimeout",
+                new Class<?>[]{context.getClass()}, new Object[]{context});
+    }
+
+    private static void invokeScheduleTimeout(JobRunnerHarness h, Object context) {
+        invokeRunner(h, "scheduleTimeout",
                 new Class<?>[]{context.getClass()}, new Object[]{context});
     }
 
