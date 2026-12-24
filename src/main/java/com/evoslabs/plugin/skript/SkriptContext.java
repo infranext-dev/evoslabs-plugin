@@ -24,7 +24,7 @@ public final class SkriptContext {
     }
 
     public String version() {
-        return skript == null ? null : skript.getPluginMeta().getVersion();
+        return skript == null ? null : skript.getDescription().getVersion();
     }
 
     public Plugin plugin() {

@@ -77,7 +77,7 @@ public final class SyncJobRunner {
         }
         ApiTypes.ServerInfo info = ServerFingerprint.capture(
                 settings.get().serverName(),
-                plugin.getPluginMeta().getVersion()
+                plugin.getDescription().getVersion()
         );
         Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
             try {

@@ -42,7 +42,7 @@ public final class LinkService {
         Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
             ApiTypes.ServerInfo info = ServerFingerprint.capture(
                     settings.get().serverName(),
-                    plugin.getPluginMeta().getVersion()
+                    plugin.getDescription().getVersion()
             );
             try {
                 // Send the old token so the backend can revoke the previous

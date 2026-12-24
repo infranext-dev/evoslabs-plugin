@@ -30,7 +30,7 @@ public final class EvosLabsPlugin extends JavaPlugin {
 
         tokenStore = new ServerTokenStore(getDataFolder().toPath());
         stateStore = new SyncStateStore(getDataFolder().toPath());
-        api = new EvosApi(settings.apiUrl(), getPluginMeta().getVersion());
+        api = new EvosApi(settings.apiUrl(), getDescription().getVersion());
 
         jobRunner = new SyncJobRunner(
                 this,
@@ -78,7 +78,7 @@ public final class EvosLabsPlugin extends JavaPlugin {
 
         poller.stop();
         api.close();
-        api = new EvosApi(settings.apiUrl(), getPluginMeta().getVersion());
+        api = new EvosApi(settings.apiUrl(), getDescription().getVersion());
         jobRunner = new SyncJobRunner(
                 this,
                 () -> settings,
