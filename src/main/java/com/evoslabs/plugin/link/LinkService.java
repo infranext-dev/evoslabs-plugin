@@ -239,7 +239,8 @@ public final class LinkService {
             scheduler.runOnMain(stage);
         } catch (RuntimeException rejection) {
             if (scheduler.isMainThread()) stage.run();
-            else stage.discard();
+            else if (!scheduler.wasSubmitted(rejection)) stage.discard();
+            // A submitted stage remains queued, tracked, and unclaimed for main execution.
         }
     }
 

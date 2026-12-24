@@ -12,6 +12,7 @@ import com.evoslabs.plugin.skript.SkriptBridge;
 import com.evoslabs.plugin.sync.JobRunner;
 import com.evoslabs.plugin.sync.SyncJobRunner;
 import com.evoslabs.plugin.sync.SyncStateStore;
+import com.evoslabs.plugin.util.PluginScheduler;
 import com.evoslabs.plugin.testutil.FakeSkriptBridge;
 import com.evoslabs.plugin.testutil.PollerHarness;
 import com.evoslabs.plugin.testutil.PollerHarness.ControllableApi;
@@ -266,6 +267,96 @@ class PluginLifecycleTest {
     }
 
     @Test
+    void reloadTimerSubmissionFailureReturnsFalseWithoutMutation() throws Exception {
+        LifecycleFixture f = new LifecycleFixture(false);
+        PluginSettings previousSettings = f.lifecycle.settings();
+        ControllableApi previousApi = f.currentApi();
+        PluginScheduler.Handle previousTimer = f.scheduler.activeTimerHandles().get(0);
+        f.scheduler.rejectTimer(true);
+        boolean[] returned = {true};
+        Throwable[] thrown = {null};
+        try {
+            returned[0] = f.lifecycle.reload();
+        } catch (Throwable failure) {
+            thrown[0] = failure;
+        }
+
+        assertAll(
+                () -> assertNull(thrown[0],
+                        "reload threw instead of returning false: " + thrown[0]),
+                () -> assertFalse(returned[0], "timer rejection reported a successful reload"),
+                () -> assertSame(previousSettings, f.lifecycle.settings(),
+                        "timer rejection changed settings before restart succeeded"),
+                () -> assertSame(previousApi, f.lifecycle.api(),
+                        "timer rejection changed the current API before restart succeeded"),
+                () -> assertFalse(previousApi.isClosed(),
+                        "timer rejection closed the current API"),
+                () -> assertEquals(List.of(previousTimer), f.scheduler.activeTimerHandles(),
+                        "timer rejection canceled or replaced the accepted timer"),
+                () -> assertEquals(0, f.scheduler.timerCancelAttempts(),
+                        "timer rejection canceled old state before validating replacement")
+        );
+
+        ControllableApi unusedReplacement = f.apis.get(1);
+        f.scheduler.rejectTimer(false);
+        runAsyncWorker(f.scheduler, "unused-reload-api-close");
+        assertTrue(unusedReplacement.isClosed(), "unused replacement API leaked");
+        assertEquals(1, unusedReplacement.closeCount());
+        assertTrue(unusedReplacement.closeMainFlags().stream().allMatch(flag -> !flag));
+        f.advanceTime(5_000L);
+        f.drainCurrent();
+        assertEquals(1, previousApi.pollCount(),
+                "previous timer did not remain accepting after rejected reload");
+        assertEquals(0, unusedReplacement.pollCount(),
+                "rejected reload activated the replacement generation");
+        assertSame(previousApi, f.lifecycle.api());
+        assertEquals(1, f.scheduler.rejections());
+        f.assertNoTaskFailures();
+    }
+
+    @Test
+    void reloadTimerCancelFailureRollsBackReplacementWithoutStranding() throws Exception {
+        LifecycleFixture f = new LifecycleFixture(false);
+        PluginSettings previousSettings = f.lifecycle.settings();
+        ControllableApi previousApi = f.currentApi();
+        PluginScheduler.Handle previousTimer = f.scheduler.activeTimerHandles().get(0);
+        f.scheduler.failNextTimerCancel();
+        boolean[] returned = {true};
+        Throwable[] thrown = {null};
+        try {
+            returned[0] = f.lifecycle.reload();
+        } catch (Throwable failure) {
+            thrown[0] = failure;
+        }
+
+        assertAll(
+                () -> assertNull(thrown[0],
+                        "cancel failure escaped reload instead of rolling back: " + thrown[0]),
+                () -> assertFalse(returned[0], "cancel failure reported a successful reload"),
+                () -> assertSame(previousSettings, f.lifecycle.settings()),
+                () -> assertSame(previousApi, f.lifecycle.api()),
+                () -> assertFalse(previousApi.isClosed()),
+                () -> assertEquals(List.of(previousTimer), f.scheduler.activeTimerHandles(),
+                        "cancel failure stranded a replacement or canceled the old timer"),
+                () -> assertEquals(2, f.scheduler.timerCancelAttempts(),
+                        "replacement timer was not canceled after old-timer cancel failure")
+        );
+
+        ControllableApi unusedReplacement = f.apis.get(1);
+        runAsyncWorker(f.scheduler, "cancel-rollback-api-close");
+        assertTrue(unusedReplacement.isClosed(), "rolled-back replacement API leaked");
+        assertEquals(1, unusedReplacement.closeCount());
+        f.advanceTime(5_000L);
+        f.drainCurrent();
+        assertEquals(1, previousApi.pollCount(),
+                "old timer did not remain accepting after cancel rollback");
+        assertEquals(0, unusedReplacement.pollCount());
+        assertSame(previousApi, f.lifecycle.api());
+        assertEquals(0, f.scheduler.rejections());
+        f.assertNoTaskFailures();
+    }
+
+    @Test
     void reloadSerializesClaimsPausedBetweenBusyCheckAndClientSwap() throws Exception {
         LifecycleFixture f = new LifecycleFixture(false);
         CountDownLatch reloadEntered = new CountDownLatch(1);
@@ -450,6 +541,142 @@ class PluginLifecycleTest {
     }
 
     @Test
+    void queuedLinkCompletionWritesTokenResetsViewAndSucceedsOnceOnMain() throws Exception {
+        LifecycleFixture f = new LifecycleFixture(false);
+        f.advanceTime(5_000L);
+        f.drainCurrent();
+        assertNotEquals(0L, f.lifecycle.poller().lastSeenAt());
+        List<String> callbacks = new CopyOnWriteArrayList<>();
+        List<Boolean> callbackMainFlags = new CopyOnWriteArrayList<>();
+        List<String> tokensAtCallback = new CopyOnWriteArrayList<>();
+        List<Long> viewsAtCallback = new CopyOnWriteArrayList<>();
+
+        f.lifecycle.links().link("code", failure -> {
+            callbackMainFlags.add(f.scheduler.isMainThread());
+            callbacks.add("failure:" + failure);
+        }, result -> {
+            callbackMainFlags.add(f.scheduler.isMainThread());
+            tokensAtCallback.add(f.tokenStore.read().orElse(null));
+            viewsAtCallback.add(f.lifecycle.poller().lastSeenAt());
+            callbacks.add("success:" + result.projectName());
+        });
+        f.scheduler.submitThenThrowMain(true);
+        runAsyncWorker(f.scheduler, "queued-link-completion");
+        boolean busyBeforeDrain = f.lifecycle.links().isBusy();
+        f.scheduler.runMainTasks();
+        f.scheduler.runMainTasks();
+
+        assertAll(
+                () -> assertEquals(1, f.scheduler.rejections()),
+                () -> assertTrue(f.scheduler.lastRejectionWasSubmitted()),
+                () -> assertTrue(busyBeforeDrain,
+                        "accepted link completion was marked drained before callback exit"),
+                () -> assertEquals("fake-token", f.tokenStore.read().orElse(null),
+                        "queued link token write was suppressed"),
+                () -> assertEquals(0L, f.lifecycle.poller().lastSeenAt(),
+                        "queued link view reset was suppressed"),
+                () -> assertNull(f.lifecycle.poller().projectId()),
+                () -> assertEquals(List.of("success:project"), callbacks,
+                        "queued link success was suppressed or duplicated"),
+                () -> assertEquals(List.of(true), callbackMainFlags,
+                        "link callback escaped the main scheduler slice"),
+                () -> assertEquals(List.of("fake-token"), tokensAtCallback,
+                        "token write did not precede the main success callback"),
+                () -> assertEquals(List.of(0L), viewsAtCallback,
+                        "view reset did not precede the main success callback"),
+                () -> assertEquals(1, f.currentApi().linkAttempts()),
+                () -> assertFalse(f.lifecycle.links().isBusy())
+        );
+        f.scheduler.runMainTasks();
+        assertEquals(1, callbacks.size());
+        assertEquals("fake-token", f.tokenStore.read().orElse(null));
+        f.assertNoTaskFailures();
+    }
+
+    @Test
+    void queuedUnlinkReplyClearsTokenResetsViewAndRepliesOnceOnMain() throws Exception {
+        LifecycleFixture f = new LifecycleFixture(false);
+        f.advanceTime(5_000L);
+        f.drainCurrent();
+        assertNotEquals(0L, f.lifecycle.poller().lastSeenAt());
+        List<String> replies = new CopyOnWriteArrayList<>();
+        List<Boolean> replyMainFlags = new CopyOnWriteArrayList<>();
+
+        f.lifecycle.links().unlink(reply -> {
+            replyMainFlags.add(f.scheduler.isMainThread());
+            replies.add(reply);
+        });
+        f.scheduler.submitThenThrowMain(true);
+        runAsyncWorker(f.scheduler, "queued-unlink-completion");
+        boolean busyBeforeDrain = f.lifecycle.links().isBusy();
+        f.scheduler.runMainTasks();
+        f.scheduler.runMainTasks();
+
+        assertAll(
+                () -> assertEquals(1, f.scheduler.rejections()),
+                () -> assertTrue(f.scheduler.lastRejectionWasSubmitted()),
+                () -> assertTrue(busyBeforeDrain,
+                        "accepted unlink reply was marked drained before callback exit"),
+                () -> assertTrue(f.tokenStore.read().isEmpty(),
+                        "queued unlink token clear was suppressed"),
+                () -> assertEquals(0L, f.lifecycle.poller().lastSeenAt(),
+                        "queued unlink view reset was suppressed"),
+                () -> assertEquals(List.of(
+                        "Server unlinked. Scripts already on disk are left in place."), replies,
+                        "queued unlink reply was suppressed or duplicated"),
+                () -> assertEquals(List.of(true), replyMainFlags,
+                        "unlink reply escaped the main scheduler slice"),
+                () -> assertEquals(1, f.currentApi().unlinkCount()),
+                () -> assertFalse(f.lifecycle.links().isBusy())
+        );
+        f.scheduler.runMainTasks();
+        assertEquals(1, replies.size());
+        assertTrue(f.tokenStore.read().isEmpty());
+        f.assertNoTaskFailures();
+    }
+
+    @Test
+    void linkCloseFencesQueuedOrRejectedCompletionAndDrainsInBothModes() throws Exception {
+        for (boolean queueThenThrow : List.of(false, true)) {
+            LifecycleFixture f = new LifecycleFixture(false);
+            f.advanceTime(5_000L);
+            f.drainCurrent();
+            assertNotEquals(0L, f.lifecycle.poller().lastSeenAt());
+            List<String> callbacks = new CopyOnWriteArrayList<>();
+            f.lifecycle.links().link("code", callbacks::add,
+                    result -> callbacks.add("success"));
+            if (queueThenThrow) f.scheduler.submitThenThrowMain(true);
+            else f.scheduler.rejectMain(true);
+
+            runAsyncWorker(f.scheduler, "close-link-rejection-" + queueThenThrow);
+            boolean busyBeforeClose = f.lifecycle.links().isBusy();
+            CompletableFuture<Void> close = f.lifecycle.links().close();
+            CompletableFuture<Void> repeated = f.lifecycle.links().close();
+            assertSame(close, repeated);
+            awaitDone(close);
+            f.scheduler.runMainTasks();
+            f.scheduler.runMainTasks();
+
+            assertAll(
+                    () -> assertEquals(queueThenThrow, busyBeforeClose,
+                            "link busy accounting did not match submission metadata"),
+                    () -> assertEquals(1, f.scheduler.rejections()),
+                    () -> assertEquals(queueThenThrow, f.scheduler.lastRejectionWasSubmitted()),
+                    () -> assertEquals("token", f.tokenStore.read().orElse(null),
+                            "main close allowed a late link token write"),
+                    () -> assertNotEquals(0L, f.lifecycle.poller().lastSeenAt(),
+                            "main close allowed a late link view reset"),
+                    () -> assertTrue(callbacks.isEmpty(),
+                            "main close allowed a late link callback"),
+                    () -> assertEquals(1, f.currentApi().linkAttempts()),
+                    () -> assertFalse(f.lifecycle.links().isBusy(),
+                            "link close stranded work in mode " + queueThenThrow)
+            );
+            f.assertNoTaskFailures();
+        }
+    }
+
+    @Test
     void lifecycleCloseOrdersApiAfterAllDrainsAndNeverClosesApiOnMain() throws Exception {
         LifecycleFixture f = new LifecycleFixture(false);
         f.fakeRunner.autoCompleteClose(false);
@@ -579,6 +806,85 @@ class PluginLifecycleTest {
         assertEquals(1, f.currentApi().closeCount());
         assertTrue(f.modernAccess.offMainCalls.isEmpty(), f.modernAccess.offMainCalls::toString);
         f.assertNoTaskFailures();
+    }
+
+    @Test
+    void linkSubmitAsyncMainRejectionRunsHttpOnDaemonExactlyOnce() throws Exception {
+        for (boolean queueThenThrow : List.of(false, true)) {
+            LifecycleFixture f = new LifecycleFixture(false);
+            CountDownLatch entered = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            f.currentApi().blockLink(entered, release);
+            if (queueThenThrow) f.scheduler.submitThenThrowAsync(true);
+            else f.scheduler.rejectAsync(true);
+            List<String> callbacks = new CopyOnWriteArrayList<>();
+
+            f.lifecycle.links().link("code", callbacks::add,
+                    result -> callbacks.add("success"));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            assertEquals(List.of(false), f.currentApi().linkMainFlags());
+            assertEquals(1, f.currentApi().linkThreadNames().size());
+            assertTrue(f.currentApi().linkThreadNames().get(0).startsWith("evoslabs-link-http"));
+            assertEquals(List.of(true), f.currentApi().linkDaemonFlags());
+            assertTrue(f.lifecycle.links().isBusy());
+
+            CompletableFuture<Void> close = f.lifecycle.links().close();
+            assertFalse(close.isDone());
+            release.countDown();
+            awaitDone(close);
+            f.scheduler.runAsyncTasks();
+            f.scheduler.runMainTasks();
+            f.scheduler.runAsyncTasks();
+            f.scheduler.runMainTasks();
+
+            assertEquals(1, f.currentApi().linkAttempts(),
+                    "daemon fallback and queued stage both executed link HTTP");
+            assertEquals(1, f.currentApi().linkMainFlags().size());
+            assertTrue(callbacks.isEmpty(), "closed link produced a late callback");
+            assertEquals("token", f.tokenStore.read().orElse(null));
+            assertEquals(1, f.scheduler.rejections());
+            assertEquals(queueThenThrow, f.scheduler.lastRejectionWasSubmitted());
+            assertFalse(f.lifecycle.links().isBusy());
+            f.assertNoTaskFailures();
+        }
+    }
+
+    @Test
+    void lifecycleExecuteAsyncRejectionClosesApiOffMainAndCompletesAfterCallback()
+            throws Exception {
+        for (boolean queueThenThrow : List.of(false, true)) {
+            LifecycleFixture f = new LifecycleFixture(false);
+            CountDownLatch entered = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            f.currentApi().blockClose(entered, release);
+            if (queueThenThrow) f.scheduler.submitThenThrowAsync(true);
+            else f.scheduler.rejectAsync(true);
+
+            CompletableFuture<Void> close = f.lifecycle.close();
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            assertFalse(close.isDone(), "lifecycle completed before API close callback exited");
+            assertEquals(1, f.currentApi().closeCount());
+            assertEquals(List.of(false), f.currentApi().closeMainFlags());
+            assertEquals(1, f.currentApi().closeThreadNames().size());
+            assertTrue(f.currentApi().closeThreadNames().get(0).startsWith("evoslabs-api-close"));
+            assertEquals(List.of(true), f.currentApi().closeDaemonFlags());
+
+            release.countDown();
+            awaitDone(close);
+            f.scheduler.runAsyncTasks();
+            f.scheduler.runMainTasks();
+            f.scheduler.runAsyncTasks();
+            f.scheduler.runMainTasks();
+
+            assertEquals(1, f.currentApi().closeCount(),
+                    "daemon fallback and queued stage both closed the API");
+            assertEquals(1, f.currentApi().closeMainFlags().size());
+            assertEquals(1, f.scheduler.rejections());
+            assertEquals(queueThenThrow, f.scheduler.lastRejectionWasSubmitted());
+            assertSame(close, f.lifecycle.close());
+            assertEquals(1, f.currentApi().closeCount());
+            f.assertNoTaskFailures();
+        }
     }
 
     @Test

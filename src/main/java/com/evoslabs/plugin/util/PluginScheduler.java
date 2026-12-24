@@ -14,6 +14,15 @@ public interface PluginScheduler {
 
     Handle runAsyncTimer(Runnable task, long initialDelayMs, long periodMs);
 
+    /**
+     * Whether a rejected submission was enqueued before the exception was thrown.
+     * False means rejection before enqueue, as with the existing Bukkit adapter.
+     * An adapter that enqueues before throwing must override this and return true.
+     */
+    default boolean wasSubmitted(RuntimeException rejection) {
+        return false;
+    }
+
     interface Handle {
         void cancel();
 

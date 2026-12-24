@@ -112,9 +112,13 @@ public final class PluginLifecycle {
 
             // Every old-generation operation is drained by the busy checks above,
             // and the claim lock prevents a new old-generation claim during swap.
+            // Restart first: rejection leaves settings, API, timer, and accepting state intact.
+            if (!poller.restart(reloaded.pollIntervalSeconds())) {
+                retireApiAsync(replacement);
+                return false;
+            }
             settings = reloaded;
             currentApi = replacement;
-            poller.start();
             retireApiAsync(previous);
             return true;
         }

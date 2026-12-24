@@ -18,6 +18,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Handler;
@@ -351,6 +352,16 @@ public final class PollerHarness {
         private final List<Boolean> linkMainFlags = new CopyOnWriteArrayList<>();
         private final List<Boolean> unlinkMainFlags = new CopyOnWriteArrayList<>();
         private final List<Boolean> closeMainFlags = new CopyOnWriteArrayList<>();
+        private final List<String> pollThreadNames = new CopyOnWriteArrayList<>();
+        private final List<String> requestSyncThreadNames = new CopyOnWriteArrayList<>();
+        private final List<String> linkThreadNames = new CopyOnWriteArrayList<>();
+        private final List<String> unlinkThreadNames = new CopyOnWriteArrayList<>();
+        private final List<String> closeThreadNames = new CopyOnWriteArrayList<>();
+        private final List<Boolean> pollDaemonFlags = new CopyOnWriteArrayList<>();
+        private final List<Boolean> requestSyncDaemonFlags = new CopyOnWriteArrayList<>();
+        private final List<Boolean> linkDaemonFlags = new CopyOnWriteArrayList<>();
+        private final List<Boolean> unlinkDaemonFlags = new CopyOnWriteArrayList<>();
+        private final List<Boolean> closeDaemonFlags = new CopyOnWriteArrayList<>();
         private final AtomicInteger closeCount = new AtomicInteger();
         private final AtomicInteger pollAttempts = new AtomicInteger();
         private final AtomicInteger linkAttempts = new AtomicInteger();
@@ -366,6 +377,7 @@ public final class PollerHarness {
                 throws ApiException, IOException, InterruptedException {
             pollAttempts.incrementAndGet();
             pollMainFlags.add(scheduler.isMainThread());
+            recordThread(pollThreadNames, pollDaemonFlags);
             awaitBlock(pollBlock);
             if (pollFailure != null) throw pollFailure;
             return super.poll(token, info);
@@ -395,6 +407,7 @@ public final class PollerHarness {
         @Override
         public void requestSync(String token) throws ApiException, IOException, InterruptedException {
             requestSyncMainFlags.add(scheduler.isMainThread());
+            recordThread(requestSyncThreadNames, requestSyncDaemonFlags);
             awaitBlock(requestSyncBlock);
             super.requestSync(token);
         }
@@ -404,6 +417,7 @@ public final class PollerHarness {
                 throws ApiException, IOException, InterruptedException {
             linkAttempts.incrementAndGet();
             linkMainFlags.add(scheduler.isMainThread());
+            recordThread(linkThreadNames, linkDaemonFlags);
             awaitBlock(linkBlock);
             if (linkFailure != null) throw linkFailure;
             return super.link(code, previousToken, info);
@@ -412,6 +426,7 @@ public final class PollerHarness {
         @Override
         public void unlink(String token) throws ApiException, IOException, InterruptedException {
             unlinkMainFlags.add(scheduler.isMainThread());
+            recordThread(unlinkThreadNames, unlinkDaemonFlags);
             awaitBlock(unlinkBlock);
             super.unlink(token);
         }
@@ -420,8 +435,15 @@ public final class PollerHarness {
         public void close() {
             closeCount.incrementAndGet();
             closeMainFlags.add(scheduler.isMainThread());
+            recordThread(closeThreadNames, closeDaemonFlags);
             awaitBlock(closeBlock);
             super.close();
+        }
+
+        private static void recordThread(List<String> names, List<Boolean> daemonFlags) {
+            Thread thread = Thread.currentThread();
+            names.add(thread.getName());
+            daemonFlags.add(thread.isDaemon());
         }
 
         private static void awaitBlock(AtomicReference<LatchControl> reference) {
@@ -503,6 +525,46 @@ public final class PollerHarness {
         public List<Boolean> closeMainFlags() {
             return List.copyOf(closeMainFlags);
         }
+
+        public List<String> pollThreadNames() {
+            return List.copyOf(pollThreadNames);
+        }
+
+        public List<String> requestSyncThreadNames() {
+            return List.copyOf(requestSyncThreadNames);
+        }
+
+        public List<String> linkThreadNames() {
+            return List.copyOf(linkThreadNames);
+        }
+
+        public List<String> unlinkThreadNames() {
+            return List.copyOf(unlinkThreadNames);
+        }
+
+        public List<String> closeThreadNames() {
+            return List.copyOf(closeThreadNames);
+        }
+
+        public List<Boolean> pollDaemonFlags() {
+            return List.copyOf(pollDaemonFlags);
+        }
+
+        public List<Boolean> requestSyncDaemonFlags() {
+            return List.copyOf(requestSyncDaemonFlags);
+        }
+
+        public List<Boolean> linkDaemonFlags() {
+            return List.copyOf(linkDaemonFlags);
+        }
+
+        public List<Boolean> unlinkDaemonFlags() {
+            return List.copyOf(unlinkDaemonFlags);
+        }
+
+        public List<Boolean> closeDaemonFlags() {
+            return List.copyOf(closeDaemonFlags);
+        }
     }
 
     /** Manual scheduler with thread-local main identity and no monitor held across callbacks. */
@@ -518,7 +580,13 @@ public final class PollerHarness {
         private volatile boolean rejectMainLater;
         private volatile boolean rejectAsync;
         private volatile boolean rejectAsyncLater;
+        private volatile boolean rejectTimer;
+        private volatile boolean submitThenThrowMain;
+        private volatile boolean submitThenThrowAsync;
+        private volatile boolean lastRejectionWasSubmitted;
+        private final AtomicBoolean failNextTimerCancel = new AtomicBoolean();
         private final AtomicInteger rejections = new AtomicInteger();
+        private final AtomicInteger timerCancelAttempts = new AtomicInteger();
 
         @Override
         public boolean isMainThread() {
@@ -527,33 +595,42 @@ public final class PollerHarness {
 
         @Override
         public Handle runOnMain(Runnable task) {
-            if (rejectMain) throw rejection();
-            return schedule(task, 0L, 0L, true);
+            if (rejectMain) throw rejection(false);
+            Handle handle = schedule(task, 0L, 0L, true);
+            if (submitThenThrowMain) throw rejection(true);
+            return handle;
         }
 
         @Override
         public Handle runAsync(Runnable task) {
-            if (rejectAsync) throw rejection();
-            return schedule(task, 0L, 0L, false);
+            if (rejectAsync) throw rejection(false);
+            Handle handle = schedule(task, 0L, 0L, false);
+            if (submitThenThrowAsync) throw rejection(true);
+            return handle;
         }
 
         @Override
         public Handle runOnMainLater(Runnable task, long delayMs) {
-            if (rejectMainLater) throw rejection();
+            if (rejectMainLater) throw rejection(false);
             return schedule(task, delayMs, 0L, true);
         }
 
         @Override
         public Handle runAsyncLater(Runnable task, long delayMs) {
-            if (rejectAsyncLater) throw rejection();
+            if (rejectAsyncLater) throw rejection(false);
             return schedule(task, delayMs, 0L, false);
         }
 
         @Override
         public Handle runAsyncTimer(Runnable task, long initialDelayMs, long periodMs) {
-            if (rejectAsyncLater) throw rejection();
             if (periodMs <= 0L) throw new IllegalArgumentException("periodMs must be positive");
+            if (rejectTimer || rejectAsyncLater) throw rejection(false);
             return schedule(task, initialDelayMs, periodMs, false);
+        }
+
+        @Override
+        public boolean wasSubmitted(RuntimeException rejection) {
+            return rejection instanceof SchedulerRejection scheduled && scheduled.submitted;
         }
 
         private synchronized Handle schedule(Runnable task, long delayMs, long periodMs, boolean main) {
@@ -563,9 +640,19 @@ public final class PollerHarness {
             return scheduled;
         }
 
-        private IllegalStateException rejection() {
+        private IllegalStateException rejection(boolean submitted) {
             rejections.incrementAndGet();
-            return new IllegalStateException("scheduler rejected task");
+            lastRejectionWasSubmitted = submitted;
+            return new SchedulerRejection(submitted);
+        }
+
+        private static final class SchedulerRejection extends IllegalStateException {
+            private final boolean submitted;
+
+            private SchedulerRejection(boolean submitted) {
+                super(submitted ? "scheduler enqueued task before rejection" : "scheduler rejected task");
+                this.submitted = submitted;
+            }
         }
 
         public MutableClock clock() {
@@ -661,8 +748,44 @@ public final class PollerHarness {
             rejectAsyncLater = value;
         }
 
+        public void rejectTimer(boolean value) {
+            rejectTimer = value;
+        }
+
+        public void submitThenThrowMain(boolean value) {
+            submitThenThrowMain = value;
+        }
+
+        public void submitThenThrowAsync(boolean value) {
+            submitThenThrowAsync = value;
+        }
+
+        public void failNextTimerCancel() {
+            failNextTimerCancel.set(true);
+        }
+
         public int rejections() {
             return rejections.get();
+        }
+
+        public boolean lastRejectionWasSubmitted() {
+            return lastRejectionWasSubmitted;
+        }
+
+        public int timerCancelAttempts() {
+            return timerCancelAttempts.get();
+        }
+
+        public synchronized int activeTimerCount() {
+            return activeTimerHandles().size();
+        }
+
+        public synchronized List<PluginScheduler.Handle> activeTimerHandles() {
+            List<PluginScheduler.Handle> handles = new ArrayList<>();
+            for (ScheduledTask task : tasks) {
+                if (task.periodMs > 0L && !task.cancelled && !task.done) handles.add(task);
+            }
+            return List.copyOf(handles);
         }
 
         private final class ScheduledTask implements Handle {
@@ -684,6 +807,12 @@ public final class PollerHarness {
 
             @Override
             public void cancel() {
+                if (periodMs > 0L) {
+                    timerCancelAttempts.incrementAndGet();
+                    if (failNextTimerCancel.compareAndSet(true, false)) {
+                        throw new IllegalStateException("timer cancellation rejected");
+                    }
+                }
                 cancelled = true;
             }
 

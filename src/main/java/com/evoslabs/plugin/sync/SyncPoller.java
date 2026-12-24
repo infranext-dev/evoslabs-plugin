@@ -96,21 +96,63 @@ public final class SyncPoller {
 
     public void start() {
         synchronized (claimLock) {
-            PluginScheduler.Handle previous;
             synchronized (lock) {
                 if (closed) return;
-                generation++;
-                accepting = false;
-                previous = task;
-                task = null;
             }
-            if (previous != null) previous.cancel();
-            long periodMs = Math.max(2_000L, settings.get().pollIntervalSeconds() * 1_000L);
-            PluginScheduler.Handle replacement = scheduler.runAsyncTimer(this::tick, 1_000L, periodMs);
+            restartLocked(settings.get().pollIntervalSeconds());
+        }
+    }
+
+    /**
+     * Creates the replacement timer before canceling old state. The lifecycle
+     * holds {@code claimLock} across this call and its settings/API swap.
+     */
+    public boolean restart(long pollIntervalSeconds) {
+        synchronized (claimLock) {
             synchronized (lock) {
-                task = replacement;
-                accepting = true;
+                if (closed) return false;
             }
+            try {
+                restartLocked(pollIntervalSeconds);
+                return true;
+            } catch (RuntimeException failure) {
+                return false;
+            }
+        }
+    }
+
+    /** Caller holds {@code claimLock}; failed restart leaves the old generation intact. */
+    private void restartLocked(long pollIntervalSeconds) {
+        PluginScheduler.Handle previous;
+        long replacementGeneration;
+        synchronized (lock) {
+            previous = task;
+            replacementGeneration = generation + 1;
+        }
+        long periodMs = Math.max(2_000L, pollIntervalSeconds * 1_000L);
+        TimerStage replacementStage = new TimerStage();
+        PluginScheduler.Handle replacement = scheduler.runAsyncTimer(
+                replacementStage, 1_000L, periodMs);
+        if (previous != null) {
+            try {
+                previous.cancel();
+            } catch (RuntimeException cancelFailure) {
+                if (!previous.isCancelled()) {
+                    try {
+                        replacement.cancel();
+                    } catch (RuntimeException rollbackFailure) {
+                        cancelFailure.addSuppressed(rollbackFailure);
+                    }
+                    throw cancelFailure;
+                }
+                // A handle that canceled before throwing needs no rollback.
+            }
+        }
+        synchronized (lock) {
+            generation = replacementGeneration;
+            task = replacement;
+            accepting = true;
+            replacementStage.accept();
         }
     }
 
@@ -343,7 +385,8 @@ public final class SyncPoller {
             scheduler.runOnMain(stage);
         } catch (RuntimeException rejection) {
             if (scheduler.isMainThread()) stage.run();
-            else stage.discard();
+            else if (!scheduler.wasSubmitted(rejection)) stage.discard();
+            // A submitted stage remains queued, tracked, and unclaimed for main execution.
         }
     }
 
@@ -440,6 +483,20 @@ public final class SyncPoller {
         manifest = null;
         info = null;
         lastError = null;
+    }
+
+    /** Inert until its restart commits, so a rolled-back timer cannot claim old-state work. */
+    private final class TimerStage implements Runnable {
+        private volatile boolean enabled;
+
+        @Override
+        public void run() {
+            if (enabled) tick();
+        }
+
+        private void accept() {
+            enabled = true;
+        }
     }
 
     private static final class Operation {

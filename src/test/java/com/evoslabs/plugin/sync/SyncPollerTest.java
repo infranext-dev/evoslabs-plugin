@@ -287,6 +287,200 @@ class SyncPollerTest {
         h.assertNoTaskFailures();
     }
 
+    @Test
+    void manualSchedulerDistinguishesBeforeEnqueueFromQueueThenThrow() {
+        PollerHarness.ManualScheduler scheduler = new PollerHarness.ManualScheduler();
+        java.util.concurrent.atomic.AtomicInteger runs =
+                new java.util.concurrent.atomic.AtomicInteger();
+
+        scheduler.rejectMain(true);
+        RuntimeException plainMain = assertThrows(RuntimeException.class,
+                () -> scheduler.runOnMain(() -> runs.incrementAndGet()));
+        assertFalse(scheduler.wasSubmitted(plainMain));
+        assertFalse(scheduler.lastRejectionWasSubmitted());
+        assertEquals(0, scheduler.pendingTaskCount());
+
+        scheduler.rejectMain(false);
+        scheduler.submitThenThrowMain(true);
+        RuntimeException queuedMain = assertThrows(RuntimeException.class,
+                () -> scheduler.runOnMain(() -> runs.incrementAndGet()));
+        assertTrue(scheduler.wasSubmitted(queuedMain));
+        assertTrue(scheduler.lastRejectionWasSubmitted());
+        assertEquals(1, scheduler.pendingTaskCount());
+        scheduler.runMainTasks();
+        scheduler.runMainTasks();
+        assertEquals(1, runs.get());
+        scheduler.submitThenThrowMain(false);
+
+        scheduler.rejectAsync(true);
+        RuntimeException plainAsync = assertThrows(RuntimeException.class,
+                () -> scheduler.runAsync(() -> runs.incrementAndGet()));
+        assertFalse(scheduler.wasSubmitted(plainAsync));
+        assertEquals(0, scheduler.pendingTaskCount());
+
+        scheduler.rejectAsync(false);
+        scheduler.submitThenThrowAsync(true);
+        RuntimeException queuedAsync = assertThrows(RuntimeException.class,
+                () -> scheduler.runAsync(() -> runs.incrementAndGet()));
+        assertTrue(scheduler.wasSubmitted(queuedAsync));
+        assertTrue(scheduler.lastRejectionWasSubmitted());
+        assertEquals(1, scheduler.pendingTaskCount());
+        scheduler.runAsyncTasks();
+        scheduler.runAsyncTasks();
+        assertEquals(2, runs.get());
+        scheduler.submitThenThrowAsync(false);
+
+        scheduler.rejectTimer(true);
+        RuntimeException plainTimer = assertThrows(RuntimeException.class,
+                () -> scheduler.runAsyncTimer(() -> runs.incrementAndGet(), 0L, 1_000L));
+        assertFalse(scheduler.wasSubmitted(plainTimer));
+        assertEquals(0, scheduler.activeTimerCount());
+        assertEquals(5, scheduler.rejections());
+    }
+
+    @Test
+    void queuedPollDispatchSurvivesOffMainQueueThenThrowExactlyOnce() throws Exception {
+        PollerHarness h = new PollerHarness();
+        h.api().setPollResponse(pollResponse("queued-job"));
+        h.tickThroughCapture();
+        h.scheduler().submitThenThrowMain(true);
+
+        h.runAsyncTasks();
+        boolean busyBeforeDrain = h.poller().isBusy();
+        h.runMainTasks();
+        h.runMainTasks();
+
+        assertAll(
+                () -> assertEquals(1, h.scheduler().rejections()),
+                () -> assertTrue(h.scheduler().lastRejectionWasSubmitted()),
+                () -> assertTrue(busyBeforeDrain,
+                        "accepted queued dispatch was marked drained before its callback exited"),
+                () -> assertNotEquals(0L, h.poller().lastSeenAt(),
+                        "queued poll success was suppressed"),
+                () -> assertEquals("project", h.poller().projectId()),
+                () -> assertEquals(List.of("queued-job"),
+                        h.runner().calls().stream().map(call -> call.jobId()).toList(),
+                        "queued poll job dispatch was suppressed or duplicated"),
+                () -> assertEquals(List.of(true),
+                        h.runner().calls().stream().map(call -> call.main()).toList(),
+                        "poll dispatch escaped the main scheduler slice"),
+                () -> assertFalse(h.poller().isBusy())
+        );
+        h.runMainTasks();
+        assertEquals(1, h.runner().calls().size());
+        awaitDone(h.poller().close());
+        h.assertNoTaskFailures();
+    }
+
+    @Test
+    void queuedRequestSyncReplySurvivesOffMainQueueThenThrowExactlyOnce() throws Exception {
+        PollerHarness h = new PollerHarness();
+        List<String> replies = new CopyOnWriteArrayList<>();
+        List<Boolean> replyMainFlags = new CopyOnWriteArrayList<>();
+        h.poller().requestSync(reply -> {
+            replyMainFlags.add(h.scheduler().isMainThread());
+            replies.add(reply);
+        });
+        h.scheduler().submitThenThrowMain(true);
+
+        h.runAsyncTasks();
+        boolean busyBeforeDrain = h.poller().isBusy();
+        h.runMainTasks();
+        h.runMainTasks();
+
+        assertAll(
+                () -> assertEquals(1, h.scheduler().rejections()),
+                () -> assertTrue(h.scheduler().lastRejectionWasSubmitted()),
+                () -> assertTrue(busyBeforeDrain,
+                        "accepted queued reply was marked drained before its callback exited"),
+                () -> assertEquals(List.of("Sync queued. The plugin will pick it up on the next poll."),
+                        replies, "queued requestSync reply was suppressed or duplicated"),
+                () -> assertEquals(List.of(true), replyMainFlags,
+                        "requestSync reply escaped the main scheduler slice"),
+                () -> assertEquals(1, h.api().requestSyncCount()),
+                () -> assertFalse(h.poller().isBusy())
+        );
+        h.runMainTasks();
+        assertEquals(1, replies.size());
+        awaitDone(h.poller().close());
+        h.assertNoTaskFailures();
+    }
+
+    @Test
+    void mainCloseFencesQueuedOrRejectedPollAndDrainsInBothModes() throws Exception {
+        for (boolean queueThenThrow : List.of(false, true)) {
+            PollerHarness h = new PollerHarness();
+            h.api().setPollResponse(pollResponse("closed-" + queueThenThrow));
+            h.tickThroughCapture();
+            if (queueThenThrow) h.scheduler().submitThenThrowMain(true);
+            else h.scheduler().rejectMain(true);
+
+            h.runAsyncTasks();
+            boolean busyBeforeClose = h.poller().isBusy();
+            CompletableFuture<Void> close = h.poller().close();
+            CompletableFuture<Void> repeated = h.poller().close();
+            assertSame(close, repeated);
+            awaitDone(close);
+            h.runMainTasks();
+            h.runMainTasks();
+
+            assertAll(
+                    () -> assertEquals(queueThenThrow, busyBeforeClose,
+                            "busy accounting did not match submission metadata"),
+                    () -> assertEquals(1, h.scheduler().rejections()),
+                    () -> assertEquals(queueThenThrow, h.scheduler().lastRejectionWasSubmitted()),
+                    () -> assertEquals(0L, h.poller().lastSeenAt(),
+                            "main close allowed a late poll view mutation"),
+                    () -> assertTrue(h.runner().calls().isEmpty(),
+                            "main close allowed a late poll dispatch"),
+                    () -> assertTrue(h.tokenStore().read().isPresent()),
+                    () -> assertTrue(h.logMessages().isEmpty()),
+                    () -> assertFalse(h.poller().isBusy(),
+                            "close stranded accepted work in mode " + queueThenThrow)
+            );
+            h.assertNoTaskFailures();
+        }
+    }
+
+    @Test
+    void submitAsyncMainRejectionRunsHttpOnDaemonExactlyOnce() throws Exception {
+        for (boolean queueThenThrow : List.of(false, true)) {
+            PollerHarness h = new PollerHarness();
+            CountDownLatch entered = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            h.api().blockRequestSync(entered, release);
+            if (queueThenThrow) h.scheduler().submitThenThrowAsync(true);
+            else h.scheduler().rejectAsync(true);
+            List<String> replies = new CopyOnWriteArrayList<>();
+
+            h.poller().requestSync(replies::add);
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            assertEquals(List.of(false), h.api().requestSyncMainFlags());
+            assertEquals(1, h.api().requestSyncThreadNames().size());
+            assertTrue(h.api().requestSyncThreadNames().get(0).startsWith("evoslabs-poller-http"));
+            assertEquals(List.of(true), h.api().requestSyncDaemonFlags());
+            assertTrue(h.poller().isBusy());
+
+            CompletableFuture<Void> close = h.poller().close();
+            assertFalse(close.isDone());
+            release.countDown();
+            awaitDone(close);
+            h.runAsyncTasks();
+            h.runMainTasks();
+            h.runAsyncTasks();
+            h.runMainTasks();
+
+            assertEquals(1, h.api().requestSyncCount(),
+                    "daemon fallback and queued stage both executed HTTP");
+            assertEquals(1, h.api().requestSyncMainFlags().size());
+            assertTrue(replies.isEmpty(), "closed requestSync produced a late reply");
+            assertEquals(1, h.scheduler().rejections());
+            assertEquals(queueThenThrow, h.scheduler().lastRejectionWasSubmitted());
+            assertFalse(h.poller().isBusy());
+            h.assertNoTaskFailures();
+        }
+    }
+
     private static void pollSlice(JobRunnerHarness h) {
         h.advanceTime(5_000L);
         h.runAsyncWorkerWithMainDrain();
