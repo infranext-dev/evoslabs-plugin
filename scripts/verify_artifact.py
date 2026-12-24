@@ -62,10 +62,13 @@ HARNESS_PREFIXES = (
 
 TARGET_KEYS = ("api-version", "softdepend")
 
-# A top-level key line: key at column 0, colon immediately after the key,
-# then end-of-line or whitespace before the value. "key:value" (no space)
-# is not a YAML mapping and is ignored, failing closed.
-_KEY_LINE = re.compile(r"^([A-Za-z0-9_.-]+):(?:[ \t]+(.*))?$")
+# A top-level key line: key at column 0, optional whitespace before the
+# colon (YAML permits it and PyYAML treats "key : value" as the same
+# top-level key, so spaced forms count as target-key occurrences and
+# spaced duplicates fail closed), then end-of-line or whitespace before
+# the value. "key:value" (no space after the colon) is not a block mapping
+# and is ignored, failing closed.
+_KEY_LINE = re.compile(r"^([A-Za-z0-9_.-]+)[ \t]*:(?:[ \t]+(.*))?$")
 
 
 def _parse_scalar(raw):

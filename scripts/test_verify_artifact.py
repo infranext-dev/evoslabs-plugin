@@ -377,6 +377,28 @@ class VerifyArtifactFixtureTest(unittest.TestCase):
         write_jar(jar, plugin_yml=VALID_PLUGIN_YML + "softdepend: [Skript]\n")
         self.assert_rejected(self.run_gate(jar), "softdepend expected=[Skript]")
 
+    def test_spaced_duplicate_api_version_key_is_rejected(self):
+        # YAML permits whitespace before the mapping colon, so the spaced
+        # line is the same top-level key (PyYAML safe_load agrees and lets
+        # it override the value). The duplicate must fail closed, and the
+        # spaced duplicate's actual value must not leak into the output.
+        jar = self.jar_path("spaced-duplicate-api-version.jar")
+        write_jar(jar, plugin_yml=VALID_PLUGIN_YML + 'api-version : "26.3"\n')
+        result = self.run_gate(jar)
+        self.assert_rejected(result, 'api-version expected="1.21"')
+        self.assertNotIn("26.3", result.stdout)
+        self.assertNotIn("26.3", result.stderr)
+
+    def test_spaced_duplicate_softdepend_key_is_rejected(self):
+        # Same top-level key spelled with a space before the colon; the
+        # duplicate must fail closed and its list content must not leak.
+        jar = self.jar_path("spaced-duplicate-softdepend.jar")
+        write_jar(jar, plugin_yml=VALID_PLUGIN_YML + "softdepend : [Other]\n")
+        result = self.run_gate(jar)
+        self.assert_rejected(result, "softdepend expected=[Skript]")
+        self.assertNotIn("Other", result.stdout)
+        self.assertNotIn("Other", result.stderr)
+
     def test_malformed_softdepend_list_is_rejected(self):
         jar = self.jar_path("malformed-softdepend.jar")
         write_jar(
