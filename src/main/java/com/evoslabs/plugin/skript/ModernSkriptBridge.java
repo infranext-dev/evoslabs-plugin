@@ -269,6 +269,33 @@ final class ModernSkriptBridge implements SkriptBridge {
             else scheduleMain(this::onLoadTerminatedOnMain);
         }
 
+        /**
+         * Ensures recorded termination has been applied on main before cleanup.
+         * Returns false while the actual load is still alive or off-main.
+         */
+        private boolean ensureTerminationProcessedOnMain() {
+            if (!scheduler.isMainThread()) return false;
+            synchronized (stateLock) {
+                if (!loadEnded) return false;
+                if (!loadTerminated) {
+                    loadTerminated = true;
+                    applyTerminationOnMain();
+                }
+                return true;
+            }
+        }
+
+        /** Caller holds stateLock and is on main; applies only recorded state. */
+        private void applyTerminationOnMain() {
+            Throwable failure = terminationFailure;
+            if (failure != null) {
+                diagnostics.add(new Diagnostic(null, null, "error",
+                        "Skript reload failed: " + describe(failure)));
+            } else if (loadAttempted) {
+                reloaded = true;
+            }
+        }
+
         /** Processes recorded termination and owns all diagnostic/Skript access. */
         private void onLoadTerminatedOnMain() {
             if (!scheduler.isMainThread()) {
@@ -281,13 +308,7 @@ final class ModernSkriptBridge implements SkriptBridge {
             synchronized (stateLock) {
                 if (loadTerminated) return;
                 loadTerminated = true;
-                Throwable failure = terminationFailure;
-                if (failure != null) {
-                    diagnostics.add(new Diagnostic(null, null, "error",
-                            "Skript reload failed: " + describe(failure)));
-                } else if (loadAttempted) {
-                    reloaded = true;
-                }
+                applyTerminationOnMain();
                 if (mainShutdown) {
                     finishDirect = true;
                 } else if (cancelled) {
@@ -387,6 +408,10 @@ final class ModernSkriptBridge implements SkriptBridge {
                 scheduleMain(this::finishOnMain);
                 return;
             }
+            // Cancellation can enqueue cleanup before the worker's termination
+            // submission. Apply the recorded state here, on main, before report
+            // construction; never complete while the actual load is alive.
+            if (!ensureTerminationProcessedOnMain()) return;
             if (!cleanupStarted.compareAndSet(false, true)) return;
 
             ReloadReport report;

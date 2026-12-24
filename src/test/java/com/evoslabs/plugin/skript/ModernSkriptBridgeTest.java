@@ -30,6 +30,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
@@ -428,6 +429,105 @@ class ModernSkriptBridgeTest {
         );
     }
 
+    @Test
+    void cooperativeCancelCannotOvertakeRecordedExceptionalTermination() {
+        BlockingSubmissionScheduler blocking = useBlockingSubmissionScheduler();
+        ReloadHandle handle = bridge.reload(request(5_000));
+        assertFalse(handle.completion().isDone(), "completed while load was alive");
+
+        AtomicReference<Throwable> terminationFailure = new AtomicReference<>();
+        Thread terminationWorker = new Thread(() -> {
+            try {
+                access.loadFuture.completeExceptionally(new IllegalStateException("boom"));
+            } catch (Throwable throwable) {
+                terminationFailure.set(throwable);
+            }
+        }, "modern-bridge-termination-order-worker");
+        terminationWorker.start();
+
+        ReloadReport reportBeforeRelease;
+        try {
+            // The worker is inside runOnMain after recording actual termination,
+            // but before its termination task reaches the main queue.
+            awaitLatch(blocking.submissionEntered);
+            runOffMain(handle::cancel);
+            scheduler.runMainTasks();
+            reportBeforeRelease = handle.completion().getNow(null);
+        } finally {
+            blocking.releaseSubmission.countDown();
+            joinWorker(terminationWorker);
+        }
+        if (terminationFailure.get() != null) {
+            throw new AssertionError("termination worker failed", terminationFailure.get());
+        }
+
+        scheduler.runMainTasks();
+        ReloadReport report = handle.completion().getNow(null);
+        runOffMain(handle::cancel);
+        handle.cancel();
+        scheduler.runMainTasks();
+
+        assertNotNull(report, "completion stranded after termination and repeated cancel");
+        assertAll(
+                () -> assertTrue(report.diagnostics().stream().anyMatch(diagnostic ->
+                        diagnostic.path() == null
+                                && diagnostic.line() == null
+                                && "error".equals(diagnostic.severity())
+                                && diagnostic.message().contains("IllegalStateException: boom"))),
+                () -> {
+                    if (reportBeforeRelease != null) {
+                        assertSame(reportBeforeRelease, report,
+                                "late termination processing replaced an early report");
+                    }
+                },
+                () -> assertSame(report, handle.completion().getNow(null)),
+                () -> assertEquals(1, access.capture.getLogCalls),
+                () -> assertEquals(1, access.capture.stopCalls),
+                () -> assertEquals(1, access.logAllCalls),
+                () -> assertEquals(0, scheduler.pendingTaskCount()),
+                () -> assertTrue(access.offMainCalls.isEmpty(), access.offMainCalls::toString)
+        );
+    }
+
+    @Test
+    void repeatedCooperativeCancelAfterTerminationRejectionProcessesSuccessFirst() {
+        RejectingScheduler rejecting = useRejectingScheduler(false);
+        ReloadHandle handle = bridge.reload(request(5_000));
+        assertFalse(handle.completion().isDone(), "completed while load was alive");
+
+        // The first cooperative cancel marks cancellation while work is alive.
+        runOffMain(handle::cancel);
+        rejecting.rejecting(true);
+        completeLoadOnWorker();
+        assertAll(
+                () -> assertTrue(rejecting.rejections.get() > 0),
+                () -> assertFalse(handle.completion().isDone(),
+                        "completed after rejected termination submission")
+        );
+
+        // Retry is accepted, but must process the recorded successful
+        // termination before constructing the report.
+        rejecting.rejecting(false);
+        runOffMain(handle::cancel);
+        scheduler.runMainTasks();
+        ReloadReport report = handle.completion().getNow(null);
+        runOffMain(handle::cancel);
+        handle.cancel();
+        scheduler.runMainTasks();
+
+        assertNotNull(report, "completion stranded after accepted repeated cancel");
+        assertAll(
+                () -> assertTrue(report.reloaded(),
+                        "report omitted the recorded successful reload state"),
+                () -> assertSame(report, handle.completion().getNow(null)),
+                () -> assertEquals(1, access.capture.getLogCalls),
+                () -> assertEquals(1, access.capture.stopCalls),
+                () -> assertEquals(1, access.logAllCalls),
+                () -> assertEquals(0, scheduler.pendingTaskCount()),
+                () -> assertTrue(access.offMainCalls.isEmpty(), access.offMainCalls::toString)
+        );
+    }
+
     private ReloadRequest request(long verifyWindowMs) {
         return new ReloadRequest(
                 List.of(SCRIPT), List.of(), List.of(SCRIPT), false, verifyWindowMs);
@@ -489,6 +589,14 @@ class ModernSkriptBridgeTest {
         access = new FakeAccess(scheduler);
         bridge = new ModernSkriptBridge(null, temp, scheduler, access);
         return rejectingScheduler;
+    }
+
+    private BlockingSubmissionScheduler useBlockingSubmissionScheduler() {
+        BlockingSubmissionScheduler blockingScheduler = new BlockingSubmissionScheduler();
+        scheduler = blockingScheduler;
+        access = new FakeAccess(scheduler);
+        bridge = new ModernSkriptBridge(null, temp, scheduler, access);
+        return blockingScheduler;
     }
 
     private void completeLoadOnWorker() {
@@ -584,6 +692,29 @@ class ModernSkriptBridgeTest {
 
     private static Node node(Config config, int line) {
         return new SimpleNode("key", "", line, config.getMainNode());
+    }
+
+    /** Holds the first off-main submission before it reaches the main queue. */
+    private static final class BlockingSubmissionScheduler extends FakeScheduler {
+        private final Thread mainThread = Thread.currentThread();
+        private final CountDownLatch submissionEntered = new CountDownLatch(1);
+        private final CountDownLatch releaseSubmission = new CountDownLatch(1);
+        private final AtomicBoolean blockNextOffMainSubmission = new AtomicBoolean(true);
+
+        @Override
+        public boolean isMainThread() {
+            return Thread.currentThread() == mainThread;
+        }
+
+        @Override
+        public PluginScheduler.Handle runOnMain(Runnable task) {
+            if (Thread.currentThread() != mainThread
+                    && blockNextOffMainSubmission.compareAndSet(true, false)) {
+                submissionEntered.countDown();
+                awaitLatch(releaseSubmission);
+            }
+            return super.runOnMain(task);
+        }
     }
 
     /** Rejects main-task submission while retaining FakeScheduler's manual task queue. */
