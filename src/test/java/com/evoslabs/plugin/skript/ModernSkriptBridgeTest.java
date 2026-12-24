@@ -10,13 +10,16 @@ import com.evoslabs.plugin.skript.SkriptBridge.Diagnostic;
 import com.evoslabs.plugin.skript.SkriptBridge.ReloadHandle;
 import com.evoslabs.plugin.skript.SkriptBridge.ReloadReport;
 import com.evoslabs.plugin.skript.SkriptBridge.ReloadRequest;
+import com.evoslabs.plugin.sync.SyncJobRunner;
 import com.evoslabs.plugin.testutil.FakeScheduler;
+import com.evoslabs.plugin.util.PluginScheduler;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.skriptlang.skript.lang.script.Script;
 
 import java.io.File;
+import java.lang.reflect.InvocationTargetException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -24,7 +27,11 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 
 import static org.junit.jupiter.api.Assertions.assertAll;
@@ -131,8 +138,10 @@ class ModernSkriptBridgeTest {
         boolean completedWhileAlive = handle.completion().isDone();
         int stopsWhileAlive = access.capture.stopCalls;
 
-        handle.cancel();
-        handle.cancel();
+        runOffMain(() -> {
+            handle.cancel();
+            handle.cancel();
+        });
         boolean completedOnCancellation = handle.completion().isDone();
         completeLoadOnWorker();
         scheduler.runMainTasks();
@@ -161,8 +170,10 @@ class ModernSkriptBridgeTest {
         boolean pendingDuringWindow = !handle.completion().isDone();
         int stopsBeforeCancel = access.capture.stopCalls;
 
-        handle.cancel();
-        handle.cancel();
+        runOffMain(() -> {
+            handle.cancel();
+            handle.cancel();
+        });
         scheduler.runMainTasks();
         boolean completedAfterMainCleanup = handle.completion().isDone();
         scheduler.advanceTime(5_000);
@@ -189,12 +200,11 @@ class ModernSkriptBridgeTest {
         int stopBeforeWorker = access.capture.stopCalls;
         int logAllBeforeWorker = access.logAllCalls;
 
-        scheduler.setMainThread(false);
-        access.loadFuture.completeExceptionally(new IllegalStateException("boom"));
+        runOffMain(() -> access.loadFuture.completeExceptionally(
+                new IllegalStateException("boom")));
         int getLogAfterWorker = access.capture.getLogCalls;
         int stopAfterWorker = access.capture.stopCalls;
         int logAllAfterWorker = access.logAllCalls;
-        scheduler.setMainThread(true);
         scheduler.runMainTasks();
 
         ReloadReport report = handle.completion().getNow(null);
@@ -271,11 +281,106 @@ class ModernSkriptBridgeTest {
 
     @Test
     void reloadRejectsAWorkerBeforeTouchingSkript() {
-        scheduler.setMainThread(false);
-
-        assertThrows(IllegalStateException.class, () -> bridge.reload(request(0)));
+        runOffMain(() -> assertThrows(
+                IllegalStateException.class, () -> bridge.reload(request(0))));
         assertEquals(0, access.startCalls);
         assertEquals(0, access.loadCalls);
+    }
+
+    @Test
+    void offMainTerminationRejectionAfterCooperativeCancelIsRetriedByMainClose() {
+        RejectingScheduler rejecting = useRejectingScheduler(true);
+        ReloadHandle handle = bridge.reload(request(5_000));
+        runOffMain(handle::cancel);
+        completeLoadOnWorker();
+
+        boolean completedBeforeMainClose = handle.completion().isDone();
+        int stopsBeforeMainClose = access.capture.stopCalls;
+        handle.cancel();
+        handle.cancel();
+
+        assertAll(
+                () -> assertTrue(rejecting.rejections.get() > 0),
+                () -> assertFalse(completedBeforeMainClose),
+                () -> assertEquals(0, stopsBeforeMainClose),
+                () -> assertTrue(handle.completion().isDone()),
+                () -> assertFalse(handle.completion().isCompletedExceptionally()),
+                () -> assertEquals(1, access.capture.getLogCalls),
+                () -> assertEquals(1, access.capture.stopCalls),
+                () -> assertEquals(1, access.logAllCalls),
+                () -> assertTrue(access.offMainCalls.isEmpty(), access.offMainCalls::toString)
+        );
+    }
+
+    @Test
+    void offMainCancelRejectionDuringVerificationIsRetriedByMainClose() {
+        RejectingScheduler rejecting = useRejectingScheduler(false);
+        ReloadHandle handle = bridge.reload(request(5_000));
+        completeLoadOnWorker();
+        scheduler.runMainTasks();
+        boolean pendingDuringWindow = !handle.completion().isDone();
+        rejecting.rejecting(true);
+
+        runOffMain(handle::cancel);
+        boolean completedBeforeMainClose = handle.completion().isDone();
+        handle.cancel();
+        handle.cancel();
+
+        assertAll(
+                () -> assertTrue(pendingDuringWindow),
+                () -> assertTrue(rejecting.rejections.get() > 0),
+                () -> assertFalse(completedBeforeMainClose),
+                () -> assertTrue(handle.completion().isDone()),
+                () -> assertFalse(handle.completion().isCompletedExceptionally()),
+                () -> assertEquals(1, access.capture.getLogCalls),
+                () -> assertEquals(1, access.capture.stopCalls),
+                () -> assertEquals(1, access.logAllCalls),
+                () -> assertTrue(access.offMainCalls.isEmpty(), access.offMainCalls::toString)
+        );
+    }
+
+    @Test
+    void mainShutdownCancelStopsRetentionAndLateRejectionNeedsNoOffMainCleanup() {
+        RejectingScheduler rejecting = useRejectingScheduler(true);
+        ReloadHandle handle = bridge.reload(request(5_000));
+
+        handle.cancel();
+        boolean completedWhileLoadWasAlive = handle.completion().isDone();
+        int stopsAfterMainCancel = access.capture.stopCalls;
+        completeLoadOnWorker();
+        boolean completedAfterLateTermination = handle.completion().isDone();
+        handle.cancel();
+        handle.cancel();
+
+        assertAll(
+                () -> assertFalse(completedWhileLoadWasAlive),
+                () -> assertEquals(1, stopsAfterMainCancel),
+                () -> assertTrue(rejecting.rejections.get() > 0),
+                () -> assertTrue(completedAfterLateTermination),
+                () -> assertTrue(handle.completion().isCompletedExceptionally()),
+                () -> assertEquals(1, access.capture.stopCalls),
+                () -> assertEquals(0, access.capture.getLogCalls),
+                () -> assertEquals(0, access.logAllCalls),
+                () -> assertTrue(access.offMainCalls.isEmpty(), access.offMainCalls::toString)
+        );
+    }
+
+    @Test
+    void mainSchedulerRejectionRunsTerminationAndCleanupDirectly() {
+        RejectingScheduler rejecting = useRejectingScheduler(true);
+        access.completeInline = true;
+
+        ReloadHandle handle = bridge.reload(request(5_000));
+
+        assertAll(
+                () -> assertTrue(rejecting.rejections.get() > 0),
+                () -> assertTrue(handle.completion().isDone()),
+                () -> assertFalse(handle.completion().isCompletedExceptionally()),
+                () -> assertEquals(1, access.capture.getLogCalls),
+                () -> assertEquals(1, access.capture.stopCalls),
+                () -> assertEquals(1, access.logAllCalls),
+                () -> assertTrue(access.offMainCalls.isEmpty(), access.offMainCalls::toString)
+        );
     }
 
     private ReloadRequest request(long verifyWindowMs) {
@@ -283,13 +388,120 @@ class ModernSkriptBridgeTest {
                 List.of(SCRIPT), List.of(), List.of(SCRIPT), false, verifyWindowMs);
     }
 
-    private void completeLoadOnWorker() {
-        scheduler.setMainThread(false);
+    @Test
+    void runnerOnMainRejectionRunsCompletionTaskDirectly() {
+        useRejectingScheduler(true);
+        AtomicInteger calls = new AtomicInteger();
         try {
-            access.loadFuture.complete(new ScriptInfo());
-        } finally {
-            scheduler.setMainThread(true);
+            invokeRunnerSchedule(calls::incrementAndGet, true);
+        } catch (RuntimeException rejection) {
+            throw new AssertionError("runner did not run its main completion task", rejection);
         }
+        assertEquals(1, calls.get());
+    }
+
+    @Test
+    void runnerOffMainRejectionIsRethrownWithoutRunningCompletionTask() {
+        useRejectingScheduler(true);
+        AtomicInteger calls = new AtomicInteger();
+        AtomicReference<Throwable> rejection = new AtomicReference<>();
+        runOffMain(() -> {
+            try {
+                invokeRunnerSchedule(calls::incrementAndGet, true);
+            } catch (RuntimeException exception) {
+                rejection.set(exception);
+            }
+        });
+        assertAll(
+                () -> assertTrue(rejection.get() instanceof IllegalStateException),
+                () -> assertEquals(0, calls.get())
+        );
+    }
+
+    private void invokeRunnerSchedule(Runnable task, boolean modern) {
+        try {
+            java.lang.reflect.Method method = SyncJobRunner.class.getDeclaredMethod(
+                    "scheduleCompletion",
+                    PluginScheduler.class,
+                    Runnable.class,
+                    boolean.class,
+                    long.class);
+            method.setAccessible(true);
+            method.invoke(null, scheduler, task, modern, 0L);
+        } catch (InvocationTargetException exception) {
+            Throwable cause = exception.getCause();
+            if (cause instanceof RuntimeException runtime) throw runtime;
+            throw new AssertionError(cause);
+        } catch (ReflectiveOperationException exception) {
+            throw new AssertionError(exception);
+        }
+    }
+
+    private RejectingScheduler useRejectingScheduler(boolean rejecting) {
+        RejectingScheduler rejectingScheduler = new RejectingScheduler();
+        rejectingScheduler.rejecting(rejecting);
+        scheduler = rejectingScheduler;
+        access = new FakeAccess(scheduler);
+        bridge = new ModernSkriptBridge(null, temp, scheduler, access);
+        return rejectingScheduler;
+    }
+
+    private void completeLoadOnWorker() {
+        runOffMain(() -> access.loadFuture.complete(new ScriptInfo()));
+    }
+
+    private void runOffMain(Runnable action) {
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch done = new CountDownLatch(1);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        scheduler.setMainThread(false);
+        Thread worker = new Thread(() -> {
+            started.countDown();
+            try {
+                awaitLatch(release);
+                action.run();
+            } catch (Throwable throwable) {
+                failure.set(throwable);
+            } finally {
+                done.countDown();
+            }
+        }, "modern-bridge-test-worker");
+        worker.start();
+        try {
+            awaitLatch(started);
+            release.countDown();
+            awaitLatch(done);
+        } finally {
+            release.countDown();
+            try {
+                joinWorker(worker);
+            } finally {
+                scheduler.setMainThread(true);
+            }
+        }
+        if (failure.get() != null) {
+            throw new AssertionError("Off-main action failed", failure.get());
+        }
+    }
+
+    private static void awaitLatch(CountDownLatch latch) {
+        try {
+            assertTrue(latch.await(5, TimeUnit.SECONDS), "timed out waiting for test latch");
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(exception);
+        }
+    }
+
+    private static void joinWorker(Thread worker) {
+        try {
+            worker.join(TimeUnit.SECONDS.toMillis(5));
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(exception);
+        }
+        assertFalse(worker.isAlive(), "worker thread did not terminate");
     }
 
     private static Config config(Path file) throws Exception {
@@ -299,6 +511,39 @@ class ModernSkriptBridgeTest {
 
     private static Node node(Config config, int line) {
         return new SimpleNode("key", "", line, config.getMainNode());
+    }
+
+    /** Rejects main-task submission while retaining FakeScheduler's manual task queue. */
+    private static final class RejectingScheduler extends FakeScheduler {
+        private final Thread mainThread = Thread.currentThread();
+        private final AtomicInteger rejections = new AtomicInteger();
+        private volatile boolean rejecting = true;
+
+        @Override
+        public boolean isMainThread() {
+            return Thread.currentThread() == mainThread;
+        }
+
+        @Override
+        public synchronized PluginScheduler.Handle runOnMain(Runnable task) {
+            if (rejecting) throw rejection();
+            return super.runOnMain(task);
+        }
+
+        @Override
+        public synchronized PluginScheduler.Handle runOnMainLater(Runnable task, long delayMs) {
+            if (rejecting) throw rejection();
+            return super.runOnMainLater(task, delayMs);
+        }
+
+        private void rejecting(boolean rejecting) {
+            this.rejecting = rejecting;
+        }
+
+        private IllegalStateException rejection() {
+            rejections.incrementAndGet();
+            return new IllegalStateException("scheduler rejected task");
+        }
     }
 
     /** Records the old blocking call and returns so the mechanical RED cannot hang. */
@@ -348,7 +593,7 @@ class ModernSkriptBridgeTest {
         private final FakeScheduler scheduler;
         private final TrackingFuture loadFuture = new TrackingFuture();
         private final FakeCapture capture;
-        private final List<String> offMainCalls = new ArrayList<>();
+        private final List<String> offMainCalls = new CopyOnWriteArrayList<>();
         private final List<Boolean> loadMainFlags = new ArrayList<>();
         private final List<LogEntry> loggedEntries = new ArrayList<>();
         private Set<Script> loaded = Set.of();

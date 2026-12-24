@@ -214,8 +214,9 @@ public final class SyncJobRunner implements JobRunner {
         }
 
         ConsoleCapture capture = new ConsoleCapture();
+        SkriptBridge.ReloadHandle handle;
         try {
-            SkriptBridge.ReloadHandle handle = onMainThread(() -> {
+            handle = onMainThread(() -> {
                 capture.start();
                 return bridge.reload(new SkriptBridge.ReloadRequest(
                         List.copyOf(plan.reload()),
@@ -225,37 +226,34 @@ public final class SyncJobRunner implements JobRunner {
                         settings.get().verifyWindowMs()
                 ));
             });
-            handle.completion().whenComplete((report, throwable) -> {
-                Runnable completionTask = () -> {
-                    if (throwable != null) {
-                        capture.stop();
-                        ApiTypes.SyncResult result = failureResult(info, startedAt,
-                                "Skript reload failed: " + throwable.getMessage());
-                        finish(projectId, job, info, result, null);
-                        return;
-                    }
-                    try {
-                        complete(context, report, capture, files);
-                    } catch (Throwable failure) {
-                        plugin.getLogger().log(
-                                Level.WARNING, "Failed to finish the EvosLabs sync", failure);
-                        running.set(false);
-                    }
-                };
-                if (bridge.modernApi()) {
-                    // The modern handle already owns its verification window.
-                    scheduler.runOnMain(completionTask);
-                } else {
-                    // Temporary legacy console-capture compatibility until Task 10.
-                    scheduler.runOnMainLater(completionTask, settings.get().verifyWindowMs());
-                }
-            });
         } catch (Throwable throwable) {
             capture.stop();
             ApiTypes.SyncResult result = failureResult(info, startedAt,
                     "Skript reload failed: " + throwable.getMessage());
             finish(projectId, job, info, result, null);
+            return;
         }
+        handle.completion().whenComplete((report, throwable) -> {
+            Runnable completionTask = () -> {
+                if (throwable != null) {
+                    capture.stop();
+                    ApiTypes.SyncResult result = failureResult(info, startedAt,
+                            "Skript reload failed: " + throwable.getMessage());
+                    finish(projectId, job, info, result, null);
+                    return;
+                }
+                try {
+                    complete(context, report, capture, files);
+                } catch (Throwable failure) {
+                    plugin.getLogger().log(
+                            Level.WARNING, "Failed to finish the EvosLabs sync", failure);
+                    running.set(false);
+                }
+            };
+            boolean modern = bridge.modernApi();
+            long legacyDelay = modern ? 0L : settings.get().verifyWindowMs();
+            scheduleCompletion(scheduler, completionTask, modern, legacyDelay);
+        });
     }
 
     // ── result ────────────────────────────────────────────────────────
@@ -454,6 +452,26 @@ public final class SyncJobRunner implements JobRunner {
 
     private String normalize(String message) {
         return message == null ? "" : message.replaceAll("^\\[Skript]\\s*", "").trim();
+    }
+
+    static void scheduleCompletion(
+            PluginScheduler scheduler,
+            Runnable completionTask,
+            boolean modern,
+            long legacyDelayMs
+    ) {
+        try {
+            if (modern) scheduler.runOnMain(completionTask);
+            else scheduler.runOnMainLater(completionTask, legacyDelayMs);
+        } catch (RuntimeException rejection) {
+            if (scheduler.isMainThread()) {
+                completionTask.run();
+            } else {
+                // Task 7 owns off-main terminal finalization. Do not run the
+                // main-only completion task inline or swallow the rejection.
+                throw rejection;
+            }
+        }
     }
 
     private <T> T onMainThread(Callable<T> task) throws Exception {

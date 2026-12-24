@@ -128,8 +128,7 @@ final class ModernSkriptBridge implements SkriptBridge {
             if (!files.isEmpty()) {
                 CompletableFuture<ScriptInfo> future =
                         access.loadScripts(files, OpenCloseable.EMPTY);
-                future.whenComplete((ignored, failure) ->
-                        scheduler.runOnMain(() -> handle.onLoadTerminated(failure)));
+                future.whenComplete((ignored, failure) -> handle.onLoadTerminated(failure));
             } else {
                 handle.onLoadTerminated(null);
             }
@@ -159,6 +158,7 @@ final class ModernSkriptBridge implements SkriptBridge {
         private final CompletableFuture<ReloadReport> completion = new CompletableFuture<>();
         private final Object stateLock = new Object();
         private final AtomicBoolean cleanupStarted = new AtomicBoolean();
+        private final AtomicBoolean retentionStopStarted = new AtomicBoolean();
         private final ReloadRequest request;
         private final Path root;
         private final LogCapture handler;
@@ -171,9 +171,16 @@ final class ModernSkriptBridge implements SkriptBridge {
         private boolean cleanupScheduled;
         private PluginScheduler.Handle verificationHandle;
 
+        /* Volatile for rejection recording and the off-main shutdown fallback. */
+        private volatile boolean loadEnded;
+        private volatile boolean mainShutdown;
+        private volatile boolean retentionStopped;
+        private volatile Throwable terminationFailure;
+        private volatile RuntimeException schedulingRejection;
+        private volatile Throwable retentionFailure;
+
         /* Main-thread only. */
         private boolean reloaded;
-        private boolean handlerStopAttempted;
 
         private ModernReloadHandle(
                 ReloadRequest request,
@@ -196,40 +203,91 @@ final class ModernSkriptBridge implements SkriptBridge {
 
         @Override
         public void cancel() {
+            if (scheduler.isMainThread()) cancelOnMain();
+            else cancelOffMain();
+        }
+
+        /** Cooperative timeout/cancellation: never stops Skript state off-main. */
+        private void cancelOffMain() {
             PluginScheduler.Handle verification;
             boolean scheduleCleanup = false;
             synchronized (stateLock) {
-                if (cancelled || completion.isDone()) return;
+                if (completion.isDone() || cleanupStarted.get()) return;
+                // A rejected schedule clears cleanupScheduled, so a repeated
+                // cancel can retry instead of being hidden by idempotence.
+                if (cancelled && cleanupScheduled) return;
                 cancelled = true;
                 verification = verificationHandle;
                 verificationHandle = null;
-                if (loadTerminated && !cleanupScheduled) {
+                if (loadEnded && !cleanupScheduled) {
                     cleanupScheduled = true;
                     scheduleCleanup = true;
                 }
             }
             if (verification != null) verification.cancel();
-            if (scheduleCleanup) scheduler.runOnMain(this::finishOnMain);
+            if (scheduleCleanup) scheduleMain(this::finishOnMain);
         }
 
-        /** Runs on main after the actual Skript future has terminated. */
+        /** Main shutdown/close drains deferred work synchronously when possible. */
+        private void cancelOnMain() {
+            PluginScheduler.Handle verification;
+            synchronized (stateLock) {
+                if (completion.isDone()) return;
+                cancelled = true;
+                mainShutdown = true;
+                cleanupScheduled = true;
+                verification = verificationHandle;
+                verificationHandle = null;
+            }
+            if (verification != null) verification.cancel();
+            if (!loadEnded) {
+                try {
+                    // Retention must not leak while the close future waits for
+                    // actual Skript work. No result is manufactured here.
+                    stopRetentionOnMain();
+                } catch (Throwable failure) {
+                    // stopRetentionOnMain records the failure for main cleanup.
+                }
+                return;
+            }
+            onLoadTerminatedOnMain();
+            // Also covers termination that was already processed before close.
+            finishOnMain();
+        }
+
+        /** Records actual termination on any thread before attempting main work. */
         private void onLoadTerminated(Throwable failure) {
+            synchronized (stateLock) {
+                if (loadEnded) return;
+                terminationFailure = failure;
+                loadEnded = true;
+            }
+            if (scheduler.isMainThread()) onLoadTerminatedOnMain();
+            else scheduleMain(this::onLoadTerminatedOnMain);
+        }
+
+        /** Processes recorded termination and owns all diagnostic/Skript access. */
+        private void onLoadTerminatedOnMain() {
             if (!scheduler.isMainThread()) {
-                scheduler.runOnMain(() -> onLoadTerminated(failure));
+                scheduleMain(this::onLoadTerminatedOnMain);
                 return;
             }
             boolean scheduleVerification = false;
             boolean scheduleCleanup = false;
+            boolean finishDirect = false;
             synchronized (stateLock) {
                 if (loadTerminated) return;
                 loadTerminated = true;
+                Throwable failure = terminationFailure;
                 if (failure != null) {
                     diagnostics.add(new Diagnostic(null, null, "error",
                             "Skript reload failed: " + describe(failure)));
                 } else if (loadAttempted) {
                     reloaded = true;
                 }
-                if (cancelled) {
+                if (mainShutdown) {
+                    finishDirect = true;
+                } else if (cancelled) {
                     if (!cleanupScheduled) {
                         cleanupScheduled = true;
                         scheduleCleanup = true;
@@ -238,13 +296,62 @@ final class ModernSkriptBridge implements SkriptBridge {
                     scheduleVerification = true;
                 }
             }
-            if (scheduleCleanup) scheduler.runOnMain(this::finishOnMain);
+            if (finishDirect) finishOnMain();
+            if (scheduleCleanup) scheduleMain(this::finishOnMain);
             if (scheduleVerification) scheduleVerification();
         }
 
+        /** Main rejection runs inline; off-main rejection is only recorded. */
+        private void scheduleMain(Runnable task) {
+            try {
+                scheduler.runOnMain(task);
+            } catch (RuntimeException rejection) {
+                if (scheduler.isMainThread()) task.run();
+                else onOffMainRejection(rejection);
+            }
+        }
+
+        private void onOffMainRejection(RuntimeException rejection) {
+            synchronized (stateLock) {
+                schedulingRejection = rejection;
+                cleanupScheduled = false;
+            }
+            completeExceptionallyAfterShutdownRejection();
+        }
+
+        /**
+         * A main close may already have stopped retention. Only then, after
+         * actual work ends, can rejection finish exceptionally off-main without
+         * any further handler or Skript access.
+         */
+        private void completeExceptionallyAfterShutdownRejection() {
+            if (scheduler.isMainThread()
+                    || !mainShutdown
+                    || !loadEnded
+                    || !retentionStopped
+                    || !cleanupStarted.compareAndSet(false, true)) {
+                return;
+            }
+            RuntimeException rejection = schedulingRejection;
+            IllegalStateException failure = new IllegalStateException(
+                    "Skript reload cleanup was rejected during shutdown", rejection);
+            Throwable termination = terminationFailure;
+            if (termination != null && termination != rejection) {
+                failure.addSuppressed(termination);
+            }
+            completion.completeExceptionally(failure);
+        }
+
         private void scheduleVerification() {
-            PluginScheduler.Handle scheduled = scheduler.runOnMainLater(
-                    this::verificationDue, request.verifyWindowMs());
+            PluginScheduler.Handle scheduled;
+            try {
+                scheduled = scheduler.runOnMainLater(
+                        this::verificationDue, request.verifyWindowMs());
+            } catch (RuntimeException rejection) {
+                if (scheduler.isMainThread()) verificationDue();
+                else onOffMainRejection(rejection);
+                return;
+            }
             PluginScheduler.Handle toCancel = null;
             boolean scheduleCleanup = false;
             synchronized (stateLock) {
@@ -260,7 +367,7 @@ final class ModernSkriptBridge implements SkriptBridge {
             }
             // Cancellation may have raced the delay being assigned.
             if (toCancel != null) toCancel.cancel();
-            if (scheduleCleanup) scheduler.runOnMain(this::finishOnMain);
+            if (scheduleCleanup) scheduleMain(this::finishOnMain);
         }
 
         private void verificationDue() {
@@ -274,7 +381,7 @@ final class ModernSkriptBridge implements SkriptBridge {
 
         private void finishOnMain() {
             if (!scheduler.isMainThread()) {
-                scheduler.runOnMain(this::finishOnMain);
+                scheduleMain(this::finishOnMain);
                 return;
             }
             if (!cleanupStarted.compareAndSet(false, true)) return;
@@ -282,8 +389,7 @@ final class ModernSkriptBridge implements SkriptBridge {
             ReloadReport report;
             try {
                 Collection<LogEntry> entries = new ArrayList<>(handler.getLog());
-                handlerStopAttempted = true;
-                handler.stop();
+                stopRetentionOnMain();
                 // Keep Skript's normal console output visible to server admins.
                 access.logAll(entries);
                 diagnostics.addAll(toDiagnostics(entries, root));
@@ -300,18 +406,34 @@ final class ModernSkriptBridge implements SkriptBridge {
                         !access.isAsync()
                 );
             } catch (Throwable throwable) {
-                if (!handlerStopAttempted) {
-                    handlerStopAttempted = true;
-                    try {
-                        handler.stop();
-                    } catch (Throwable stopFailure) {
-                        throwable.addSuppressed(stopFailure);
-                    }
+                try {
+                    stopRetentionOnMain();
+                } catch (Throwable stopFailure) {
+                    throwable.addSuppressed(stopFailure);
                 }
                 completion.completeExceptionally(throwable);
                 return;
             }
             completion.complete(report);
+        }
+
+        /** The only retention-stop path; it is never called off-main. */
+        private void stopRetentionOnMain() throws Throwable {
+            if (!scheduler.isMainThread()) {
+                throw new IllegalStateException("Retention stop must run on main");
+            }
+            if (retentionFailure != null) {
+                throw new IllegalStateException("Retention stop previously failed", retentionFailure);
+            }
+            if (retentionStopStarted.compareAndSet(false, true)) {
+                try {
+                    handler.stop();
+                    retentionStopped = true;
+                } catch (Throwable failure) {
+                    retentionFailure = failure;
+                    throw failure;
+                }
+            }
         }
     }
 
