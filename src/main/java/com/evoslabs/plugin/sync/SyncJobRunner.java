@@ -12,6 +12,7 @@ import com.evoslabs.plugin.log.ConsoleDiagnostics;
 import com.evoslabs.plugin.skript.SkriptBridge;
 import com.evoslabs.plugin.skript.SkriptBridgeFactory;
 import com.evoslabs.plugin.skript.SkriptContext;
+import com.evoslabs.plugin.skript.UnsupportedSkriptException;
 import com.evoslabs.plugin.util.PluginScheduler;
 
 import java.io.IOException;
@@ -137,7 +138,15 @@ public final class SyncJobRunner implements JobRunner {
             finish(projectId, job, info, result, null);
             return;
         }
-        SkriptBridge bridge = SkriptBridgeFactory.create(skript, managedRoot);
+        SkriptBridge bridge;
+        try {
+            bridge = SkriptBridgeFactory.create(skript, managedRoot, scheduler).orElse(null);
+        } catch (UnsupportedSkriptException exception) {
+            ApiTypes.SyncResult result = failureResult(info, startedAt,
+                    "Skript is installed but its API is unsupported: " + exception.getMessage());
+            finish(projectId, job, info, result, null);
+            return;
+        }
         if (bridge == null) {
             ApiTypes.SyncResult result = failureResult(
                     info, startedAt, "Skript is not installed on this server, so nothing can be loaded.");

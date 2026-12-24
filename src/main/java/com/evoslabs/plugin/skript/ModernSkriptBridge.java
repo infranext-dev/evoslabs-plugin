@@ -1,5 +1,6 @@
 package com.evoslabs.plugin.skript;
 
+import com.evoslabs.plugin.util.PluginScheduler;
 import ch.njol.skript.ScriptLoader;
 import ch.njol.skript.ScriptLoader.ScriptInfo;
 import ch.njol.skript.log.LogEntry;
@@ -35,10 +36,12 @@ final class ModernSkriptBridge implements SkriptBridge {
 
     private final SkriptContext context;
     private final Path managedRoot;
+    private final PluginScheduler scheduler;
 
-    ModernSkriptBridge(SkriptContext context, Path managedRoot) {
+    ModernSkriptBridge(SkriptContext context, Path managedRoot, PluginScheduler scheduler) {
         this.context = context;
         this.managedRoot = managedRoot;
+        this.scheduler = scheduler;
     }
 
     @Override
