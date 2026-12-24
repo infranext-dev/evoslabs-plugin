@@ -7,6 +7,9 @@ import com.evoslabs.plugin.testutil.JobRunnerHarness;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -14,6 +17,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
@@ -302,6 +306,7 @@ class SyncJobRunnerTest {
         assertEquals(1, h.postedResults().size());
         assertEquals(List.of("off-main-finalizer-probe"), h.api().postThreadNames(),
                 "finalize did not run inline on the rejecting worker");
+        assertEquals(1, h.rejections(), "real-worker finalizer branch did not reject exactly once");
         assertFalse(h.runner().isRunning());
         assertTrue(h.bridge().requests().isEmpty());
         assertTrue(h.bridge().offMainCalls().isEmpty(), h.bridge().offMainCalls()::toString);
@@ -727,6 +732,466 @@ class SyncJobRunnerTest {
         assertEquals("hash-1", state.file(JobRunnerHarness.SCRIPT).loadedHash);
         assertEquals("loaded", state.file(JobRunnerHarness.SCRIPT).status);
         h.assertNoTaskFailures();
+    }
+
+    @Test
+    void preparationExitAfterStartUsesActualReloadReport() throws Exception {
+        JobRunnerHarness h = new JobRunnerHarness(temp);
+        saveInitialState(h);
+        driveToPlan(h);
+        CountDownLatch submitted = new CountDownLatch(1);
+        CountDownLatch releaseSubmission = new CountDownLatch(1);
+        h.blockNextMainAfterSubmission(submitted, releaseSubmission);
+        Thread preparationWorker = new Thread(h.scheduler()::runAsyncTasks, "start-before-preparation-exit");
+        preparationWorker.start();
+        CompletableFuture<Void> close;
+        try {
+            assertTrue(submitted.await(5, TimeUnit.SECONDS), "reload start was not submitted");
+            h.runMainTasks();
+            assertEquals(1, h.bridge().requests().size());
+            close = h.closeRunner();
+            assertFalse(close.isDone(), "close finished while the reload handle was live");
+            assertEquals(0, h.postedResults().size());
+        } finally {
+            releaseSubmission.countDown();
+            joinWorker(preparationWorker);
+        }
+
+        SkriptBridge.ReloadReport actual = new SkriptBridge.ReloadReport(
+                true,
+                false,
+                List.of(new SkriptBridge.Diagnostic(
+                        JobRunnerHarness.SCRIPT, 91, "warning", "actual-report")),
+                Set.of(JobRunnerHarness.SCRIPT),
+                true
+        );
+        h.completeReload(actual);
+        h.runMainTasks();
+        h.runAsyncWorkerWithMainDrain();
+        h.runDueTasksConcurrently();
+        close.get(5, TimeUnit.SECONDS);
+
+        assertEquals(1, h.postedResults().size());
+        ApiTypes.SyncResult result = h.postedResults().get(0);
+        assertTrue(result.ok, "callback exit replaced the actual reload report");
+        assertTrue(result.reloaded);
+        assertEquals(0, result.errors.size(), () -> "fabricated diagnostics: " + errorMessages(result));
+        assertEquals(1, result.warnings.size());
+        assertEquals("actual-report", result.warnings.get(0).message);
+        assertEquals(91, result.warnings.get(0).line);
+        SyncState.FileState file = h.stateStore().load().file(JobRunnerHarness.SCRIPT);
+        assertEquals("hash-1", file.loadedHash);
+        assertEquals("loaded", file.status);
+        assertTrue(h.bridge().offMainCalls().isEmpty(), h.bridge().offMainCalls()::toString);
+        h.assertNoTaskFailures();
+    }
+
+    @Test
+    void offMainCloseRejectionBeforeStartHasOneAccurateError() throws Exception {
+        JobRunnerHarness h = new JobRunnerHarness(temp);
+        h.claimJob("job-1");
+        h.rejectMain(true);
+        AtomicReference<CompletableFuture<Void>> closeReference = new AtomicReference<>();
+        Thread closeWorker = new Thread(
+                () -> closeReference.set(h.closeRunner()), "pre-start-off-main-close");
+        closeWorker.start();
+        joinWorker(closeWorker);
+        h.rejectMain(false);
+        h.runAsyncWorkerWithMainDrain();
+        closeReference.get().get(5, TimeUnit.SECONDS);
+
+        assertEquals(1, h.postedResults().size());
+        assertEquals(
+                List.of("Sync runner close was rejected: IllegalStateException: scheduler rejected task"),
+                errorMessages(h.postedResults().get(0)),
+                "pre-start close rejection was misattributed or duplicated"
+        );
+        h.assertNoTaskFailures();
+    }
+
+    @Test
+    void closeDuringFailedPreparationHasOneAccurateError() throws Exception {
+        JobRunnerHarness h = new JobRunnerHarness(temp);
+        h.claimJob("job-1");
+        h.runMainTasks();
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        h.api().blockSnapshot(entered, release);
+        h.api().failSnapshot(new IllegalStateException("http-boom"));
+        Thread preparationWorker = new Thread(h.scheduler()::runAsyncTasks, "failed-preparation-close");
+        preparationWorker.start();
+        CompletableFuture<Void> close;
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            close = h.closeRunner();
+            assertFalse(close.isDone(), "close did not drain failed preparation");
+        } finally {
+            release.countDown();
+            joinWorker(preparationWorker);
+        }
+        h.runDueTasksConcurrently();
+        close.get(5, TimeUnit.SECONDS);
+
+        assertEquals(1, h.postedResults().size());
+        assertEquals(
+                List.of("The plugin could not complete the sync: IllegalStateException: http-boom"),
+                errorMessages(h.postedResults().get(0)),
+                "failed preparation was misattributed or duplicated during close"
+        );
+        h.assertNoTaskFailures();
+    }
+
+    @Test
+    void startedReloadFailureKeepsSkriptAttribution() throws Exception {
+        JobRunnerHarness h = new JobRunnerHarness(temp);
+        h.bridge().reloadFailure(new IllegalStateException("start-boom"));
+        h.startJob();
+        h.runDueTasksConcurrently();
+
+        assertEquals(1, h.postedResults().size());
+        assertEquals(
+                List.of("Skript reload failed: IllegalStateException: start-boom"),
+                errorMessages(h.postedResults().get(0))
+        );
+        h.assertNoTaskFailures();
+    }
+
+    @Test
+    void closeDrainPreservesFirstNoReloadResult() throws Exception {
+        JobRunnerHarness h = new JobRunnerHarness(temp);
+        saveInitialState(h);
+        h.autoReload(false);
+        driveToPlan(h);
+        Object context = activeContext(h);
+        Object contextLock = contextField(context, "lock");
+        CountDownLatch buildingResult = new CountDownLatch(1);
+        CountDownLatch releaseResult = new CountDownLatch(1);
+        h.blockBuildResultClock(buildingResult, releaseResult);
+        Thread preparationWorker = new Thread(h.scheduler()::runAsyncTasks, "no-reload-result-race");
+        preparationWorker.start();
+        assertTrue(buildingResult.await(5, TimeUnit.SECONDS), "no-reload result was not built");
+        CompletableFuture<Void> close;
+        synchronized (contextLock) {
+            // Let buildResult return, then hold the terminal arbitration lock.
+            // The stack condition proves the worker is inside finishOnce before
+            // close lands, so the already-built result must be the first request.
+            releaseResult.countDown();
+            awaitBlockedIn(preparationWorker, "finishOnce");
+            close = h.closeRunner();
+            assertFalse(close.isDone(), "close bypassed the in-flight result arbitration");
+        }
+        joinWorker(preparationWorker);
+        h.runDueTasksConcurrently();
+        close.get(5, TimeUnit.SECONDS);
+
+        assertEquals(1, h.postedResults().size());
+        ApiTypes.SyncResult result = h.postedResults().get(0);
+        assertTrue(result.ok, () -> "first result was replaced: " + errorMessages(result));
+        assertFalse(result.reloaded);
+        assertEquals(0, result.errors.size());
+        assertEquals(1, result.scripts.size());
+        assertEquals("written", result.scripts.get(0).status);
+        SyncState.FileState file = h.stateStore().load().file(JobRunnerHarness.SCRIPT);
+        assertEquals("hash-1", file.writtenHash, "first request lost its updateState flag");
+        assertEquals("written", file.status);
+        assertEquals("old", file.loadedHash);
+        h.assertNoTaskFailures();
+    }
+
+    @Test
+    void busyClaimDoesNotCaptureFingerprint() throws Exception {
+        JobRunnerHarness h = new JobRunnerHarness(temp);
+        h.startJob();
+        assertEquals(JobRunner.RunResult.ACCEPTED, h.claimJob("job-2"));
+        int captured = h.fingerprintCalls();
+
+        assertEquals(JobRunner.RunResult.BUSY, h.claimJob("job-3"));
+
+        assertEquals(captured, h.fingerprintCalls(), "BUSY claim performed fingerprint work");
+    }
+
+    @Test
+    void closedClaimDoesNotCaptureFingerprint() throws Exception {
+        JobRunnerHarness h = new JobRunnerHarness(temp);
+        h.closeRunner();
+        int captured = h.fingerprintCalls();
+
+        assertEquals(JobRunner.RunResult.CLOSED, h.claimJob("job-1"));
+
+        assertEquals(captured, h.fingerprintCalls(), "CLOSED claim performed fingerprint work");
+    }
+
+    @Test
+    void submitThenThrowReloadStartRunsOnceWithoutTimeout() throws Exception {
+        JobRunnerHarness h = new JobRunnerHarness(temp);
+        driveToPlan(h);
+        Object context = activeContext(h);
+        CountDownLatch beforeSubmission = new CountDownLatch(1);
+        CountDownLatch releaseSubmission = new CountDownLatch(1);
+        h.blockNextMainSubmission(beforeSubmission, releaseSubmission);
+        h.submitThenThrowMain(true);
+        Thread preparationWorker = new Thread(h.scheduler()::runAsyncTasks, "queued-start-submission");
+        preparationWorker.start();
+        assertTrue(beforeSubmission.await(5, TimeUnit.SECONDS), "start submission was not paused");
+        AtomicInteger startExecutions = new AtomicInteger();
+        Runnable startTask = () -> {
+            startExecutions.incrementAndGet();
+            invokeStartReload(h, context);
+        };
+        try {
+            // This main-thread submission queues the task and then throws. The
+            // rejection fallback and queued task must share one execution claim.
+            invokeSubmitMain(h, context, startTask);
+            h.submitThenThrowMain(false);
+            h.runMainTasks();
+        } finally {
+            h.submitThenThrowMain(false);
+            releaseSubmission.countDown();
+            joinWorker(preparationWorker);
+        }
+        h.runMainTasks();
+        h.runAsyncWorkerWithMainDrain();
+        int observedStartExecutions = startExecutions.get();
+
+        h.completeReloadSuccessfully();
+        h.runMainTasks();
+        h.runAsyncWorkerWithMainDrain();
+        h.runDueTasksConcurrently();
+
+        assertEquals(1, observedStartExecutions, "queued start and inline fallback both executed");
+        assertEquals(1, h.bridge().requests().size(), "duplicate reload start reached Skript");
+        assertEquals(1, h.api().snapshotCount(), "duplicate preparation repeated snapshot HTTP");
+        assertEquals(1, h.api().filesCount(), "duplicate preparation repeated files HTTP");
+        assertEquals(1, h.postedResults().size());
+        ApiTypes.SyncResult result = h.postedResults().get(0);
+        assertEquals(0, timeoutDiagnostics(result),
+                "duplicate start fabricated a timeout on healthy STARTED work");
+        assertTrue(result.ok, () -> "unexpected terminal errors: " + errorMessages(result));
+        assertFalse(h.runner().isRunning());
+        h.assertNoTaskFailures();
+    }
+
+    @Test
+    void submitThenThrowAsyncPreparationRunsOnce() throws Exception {
+        JobRunnerHarness h = new JobRunnerHarness(temp);
+        h.claimJob("job-1");
+        h.runMainTasks();
+        Object context = activeContext(h);
+        h.scheduler().cancelDueAsyncTasks();
+        h.submitThenThrowAsync(true);
+        AtomicInteger preparationExecutions = new AtomicInteger();
+        AtomicReference<Throwable> workerFailure = new AtomicReference<>();
+        Runnable preparation = () -> {
+            preparationExecutions.incrementAndGet();
+            invokePrepareHttp(h, context);
+        };
+        Thread submissionWorker = new Thread(() -> {
+            try {
+                invokeSubmitAsync(h, context, preparation);
+            } catch (Throwable throwable) {
+                workerFailure.set(throwable);
+            }
+        }, "queued-async-preparation");
+        submissionWorker.start();
+        joinWorker(submissionWorker);
+        if (workerFailure.get() != null) throw new AssertionError(workerFailure.get());
+        h.submitThenThrowAsync(false);
+
+        Thread queuedDrain = new Thread(h.scheduler()::runAsyncTasks, "queued-async-preparation-drain");
+        queuedDrain.start();
+        joinWorker(queuedDrain);
+        int observedPreparations = preparationExecutions.get();
+        int observedSnapshots = h.api().snapshotCount();
+        int observedFiles = h.api().filesCount();
+
+        h.scheduler().cancelAll();
+        CompletableFuture<Void> close = h.closeRunner();
+        h.runDueTasksConcurrently();
+        close.get(5, TimeUnit.SECONDS);
+
+        assertEquals(1, observedPreparations, "queued preparation and inline fallback both executed");
+        assertEquals(1, observedSnapshots, "duplicate preparation repeated snapshot HTTP");
+        assertEquals(0, observedFiles, "preparation unexpectedly reached files HTTP");
+        assertEquals(0, h.bridge().requests().size());
+        assertEquals(1, h.postedResults().size(), "submission race posted zero or duplicate results");
+        assertEquals(0, timeoutDiagnostics(h.postedResults().get(0)));
+        assertEquals(1, h.rejections(), "submit-then-throw branch was not exercised exactly once");
+        h.assertNoTaskFailures();
+    }
+
+    @Test
+    void terminalTimeoutDiagnosticSurvivesWireCap() throws Exception {
+        JobRunnerHarness h = new JobRunnerHarness(temp);
+        saveInitialState(h);
+        h.startJob();
+        h.advanceTime(60_001L);
+        h.runDueTasksConcurrently();
+        assertEquals(0, h.postedResults().size(), "timeout posted before actual termination");
+        List<SkriptBridge.Diagnostic> diagnostics = new ArrayList<>();
+        for (int i = 0; i < 200; i++) {
+            diagnostics.add(new SkriptBridge.Diagnostic("other.sk", i, "error", "other-" + i));
+        }
+
+        h.completeReload(report(diagnostics));
+        h.runMainTasks();
+        h.runAsyncWorkerWithMainDrain();
+        h.runDueTasksConcurrently();
+
+        assertEquals(1, h.postedResults().size());
+        ApiTypes.SyncResult result = h.postedResults().get(0);
+        assertEquals(200, result.errors.size());
+        assertEquals(1, timeoutDiagnostics(result),
+                "wire cap chopped the terminal timeout diagnostic");
+        SyncState.FileState file = h.stateStore().load().file(JobRunnerHarness.SCRIPT);
+        assertEquals("old", file.loadedHash, "complete ErrorSummary protection was lost");
+        assertEquals("failed", file.status);
+        h.assertNoTaskFailures();
+    }
+
+    @Test
+    void terminalDeferredDiagnosticSurvivesWireCap() throws Exception {
+        JobRunnerHarness h = new JobRunnerHarness(temp);
+        h.startJob();
+        h.rejectMain(true);
+        AtomicReference<CompletableFuture<Void>> closeReference = new AtomicReference<>();
+        Thread closeWorker = new Thread(
+                () -> closeReference.set(h.closeRunner()), "deferred-cap-off-main-close");
+        closeWorker.start();
+        joinWorker(closeWorker);
+        assertEquals(0, h.postedResults().size());
+        h.rejectMain(false);
+        List<SkriptBridge.Diagnostic> diagnostics = new ArrayList<>();
+        for (int i = 0; i < 200; i++) {
+            diagnostics.add(new SkriptBridge.Diagnostic("other.sk", i, "error", "other-" + i));
+        }
+
+        h.completeReload(report(diagnostics));
+        h.runMainTasks();
+        h.runAsyncWorkerWithMainDrain();
+        h.runDueTasksConcurrently();
+        closeReference.get().get(5, TimeUnit.SECONDS);
+
+        assertEquals(1, h.postedResults().size());
+        ApiTypes.SyncResult result = h.postedResults().get(0);
+        assertEquals(200, result.errors.size());
+        long deferredCount = result.errors.stream()
+                .filter(diagnostic -> diagnostic.message.contains("Skript reload failed"))
+                .filter(diagnostic -> diagnostic.message.contains("scheduler rejected task"))
+                .count();
+        assertEquals(1, deferredCount, "wire cap chopped the terminal deferred diagnostic");
+        assertEquals(0, timeoutDiagnostics(result));
+        h.assertNoTaskFailures();
+    }
+
+    @Test
+    void timeoutBeforeStartLatePreparationDoesNotPostAgain() throws Exception {
+        JobRunnerHarness h = new JobRunnerHarness(temp);
+        saveInitialState(h);
+        h.claimJob("job-1");
+        h.runMainTasks();
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        h.api().blockSnapshot(entered, release);
+        Thread preparationWorker = new Thread(h.scheduler()::runAsyncTasks, "timeout-unwind-preparation");
+        preparationWorker.start();
+        assertTrue(entered.await(5, TimeUnit.SECONDS));
+        h.advanceTime(60_001L);
+        Thread timeoutWorker = new Thread(h.scheduler()::runAsyncTasks, "timeout-before-start-unwind");
+        timeoutWorker.start();
+        joinWorker(timeoutWorker);
+
+        // Approved boundary characterization: non-close timeout need not wait
+        // for the blocked I/O callback to unwind before its single finalizer.
+        assertEquals(1, h.postedResults().size());
+        release.countDown();
+        joinWorker(preparationWorker);
+        h.runDueTasksConcurrently();
+
+        assertEquals(1, h.postedResults().size(), "late preparation posted a duplicate result");
+        assertEquals(1, timeoutDiagnostics(h.postedResults().get(0)));
+        assertTrue(h.bridge().loadedMainFlags().isEmpty(), "late preparation submitted main work");
+        assertEquals("old", h.stateStore().load().file(JobRunnerHarness.SCRIPT).writtenHash);
+        h.assertNoTaskFailures();
+    }
+
+    private static Object activeContext(JobRunnerHarness h) {
+        try {
+            Field active = SyncJobRunner.class.getDeclaredField("active");
+            active.setAccessible(true);
+            Object context = active.get(h.runner());
+            if (context == null) throw new AssertionError("no active job context");
+            return context;
+        } catch (ReflectiveOperationException exception) {
+            throw new AssertionError(exception);
+        }
+    }
+
+    private static Object contextField(Object context, String name) {
+        try {
+            Field field = context.getClass().getDeclaredField(name);
+            field.setAccessible(true);
+            return field.get(context);
+        } catch (ReflectiveOperationException exception) {
+            throw new AssertionError(exception);
+        }
+    }
+
+    private static void invokeSubmitMain(JobRunnerHarness h, Object context, Runnable task) {
+        invokeRunner(h, "submitMain",
+                new Class<?>[]{context.getClass(), Runnable.class, boolean.class},
+                new Object[]{context, task, true});
+    }
+
+    private static void invokeSubmitAsync(JobRunnerHarness h, Object context, Runnable task) {
+        invokeRunner(h, "submitAsync",
+                new Class<?>[]{context.getClass(), Runnable.class, boolean.class},
+                new Object[]{context, task, true});
+    }
+
+    private static void invokeStartReload(JobRunnerHarness h, Object context) {
+        invokeRunner(h, "startReloadOnMain",
+                new Class<?>[]{context.getClass()}, new Object[]{context});
+    }
+
+    private static void invokePrepareHttp(JobRunnerHarness h, Object context) {
+        invokeRunner(h, "prepareHttp",
+                new Class<?>[]{context.getClass()}, new Object[]{context});
+    }
+
+    private static void invokeRunner(
+            JobRunnerHarness h,
+            String name,
+            Class<?>[] parameterTypes,
+            Object[] arguments
+    ) {
+        try {
+            Method method = SyncJobRunner.class.getDeclaredMethod(name, parameterTypes);
+            method.setAccessible(true);
+            method.invoke(h.runner(), arguments);
+        } catch (InvocationTargetException exception) {
+            throw new AssertionError(exception.getCause());
+        } catch (ReflectiveOperationException exception) {
+            throw new AssertionError(exception);
+        }
+    }
+
+    private static void awaitBlockedIn(Thread worker, String methodName) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (System.nanoTime() < deadline) {
+            for (StackTraceElement element : worker.getStackTrace()) {
+                if (element.getClassName().equals(SyncJobRunner.class.getName())
+                        && element.getMethodName().equals(methodName)) {
+                    return;
+                }
+            }
+            if (!worker.isAlive()) break;
+            Thread.sleep(5L);
+        }
+        throw new AssertionError("worker did not reach " + methodName + ": " + worker.getName());
+    }
+
+    private static List<String> errorMessages(ApiTypes.SyncResult result) {
+        return result.errors.stream().map(diagnostic -> diagnostic.message).toList();
     }
 
     private static void driveToPlan(JobRunnerHarness h) {

@@ -49,13 +49,13 @@ public final class JobRunnerHarness {
     public static final String CLAIMED_TOKEN = "claimed-token";
 
     private final Path temp;
-    private final MutableClock clock;
+    private final HarnessClock clock;
     private final HarnessScheduler scheduler;
     private final ControllableApi api;
     private final TrackingSkriptBridge bridge;
     private final ServerTokenStore tokenStore;
     private final SyncStateStore stateStore;
-    private final PluginSettings settings;
+    private volatile PluginSettings settings;
     private final Logger logger;
     private final List<ConsoleCapture> captures = new CopyOnWriteArrayList<>();
     private final SyncJobRunner runner;
@@ -80,7 +80,7 @@ public final class JobRunnerHarness {
         } catch (IOException exception) {
             throw new UncheckedIOException(exception);
         }
-        this.clock = new MutableClock();
+        this.clock = new HarnessClock();
         this.scheduler = new HarnessScheduler(clock);
         this.api = new ControllableApi();
         this.bridge = new TrackingSkriptBridge(temp, modern, scheduler);
@@ -163,6 +163,24 @@ public final class JobRunnerHarness {
 
     public void useManagedRoot(Path path) {
         managedRoot = path;
+    }
+
+    public void autoReload(boolean value) {
+        PluginSettings current = settings;
+        settings = new PluginSettings(
+                current.apiUrl(),
+                current.scriptsFolder(),
+                current.pollIntervalSeconds(),
+                current.verifyWindowMs(),
+                current.reloadTimeoutMs(),
+                value,
+                current.serverName()
+        );
+    }
+
+    /** Block the clock read in buildResult without holding the clock monitor. */
+    public void blockBuildResultClock(CountDownLatch entered, CountDownLatch release) {
+        clock.blockBuildResult(entered, release);
     }
 
     public void controlFingerprint(
@@ -391,8 +409,27 @@ public final class JobRunnerHarness {
         scheduler.rejectAsyncLater(rejecting);
     }
 
+    public void blockNextMainSubmission(CountDownLatch entered, CountDownLatch release) {
+        scheduler.blockNextMainSubmission(entered, release);
+    }
+
+    public void blockNextMainAfterSubmission(CountDownLatch entered, CountDownLatch release) {
+        scheduler.blockNextMainAfterSubmission(entered, release);
+    }
+
+    public void submitThenThrowMain(boolean value) {
+        scheduler.submitThenThrowMain(value);
+    }
+
+    public void submitThenThrowAsync(boolean value) {
+        scheduler.submitThenThrowAsync(value);
+    }
+
     public int rejections() {
         return scheduler.rejections();
+    }
+
+    private record LatchControl(CountDownLatch entered, CountDownLatch release) {
     }
 
     private record FingerprintControl(
@@ -400,6 +437,36 @@ public final class JobRunnerHarness {
             CountDownLatch release,
             RuntimeException failure
     ) {
+    }
+
+    /** Mutable clock with a one-shot buildResult latch outside its monitor. */
+    private static final class HarnessClock extends MutableClock {
+        private final AtomicReference<LatchControl> buildResultControl = new AtomicReference<>();
+
+        private void blockBuildResult(CountDownLatch entered, CountDownLatch release) {
+            buildResultControl.set(new LatchControl(entered, release));
+        }
+
+        @Override
+        public long millis() {
+            LatchControl control = buildResultControl.get();
+            if (control != null && calledFromBuildResult()
+                    && buildResultControl.compareAndSet(control, null)) {
+                control.entered().countDown();
+                awaitLatch(control.release());
+            }
+            return super.millis();
+        }
+
+        private static boolean calledFromBuildResult() {
+            for (StackTraceElement element : Thread.currentThread().getStackTrace()) {
+                if (element.getClassName().equals(SyncJobRunner.class.getName())
+                        && element.getMethodName().equals("buildResult")) {
+                    return true;
+                }
+            }
+            return false;
+        }
     }
 
     private static void awaitLatch(CountDownLatch latch) {
@@ -450,21 +517,16 @@ public final class JobRunnerHarness {
         private final List<String> postThreadNames = new CopyOnWriteArrayList<>();
         private volatile RuntimeException snapshotFailure;
         private volatile RuntimeException filesFailure;
-        private volatile CountDownLatch snapshotEntered;
-        private volatile CountDownLatch snapshotRelease;
-        private volatile CountDownLatch filesEntered;
-        private volatile CountDownLatch filesRelease;
+        private final AtomicReference<LatchControl> snapshotBlock = new AtomicReference<>();
+        private final AtomicReference<LatchControl> filesBlock = new AtomicReference<>();
 
         @Override
         public ApiTypes.Snapshot snapshot(String token)
                 throws ApiException, IOException, InterruptedException {
-            CountDownLatch entered = snapshotEntered;
-            CountDownLatch release = snapshotRelease;
-            if (entered != null) {
-                snapshotEntered = null;
-                snapshotRelease = null;
-                entered.countDown();
-                awaitLatch(release);
+            LatchControl control = snapshotBlock.getAndSet(null);
+            if (control != null) {
+                control.entered().countDown();
+                awaitLatch(control.release());
             }
             if (snapshotFailure != null) throw snapshotFailure;
             return super.snapshot(token);
@@ -474,13 +536,10 @@ public final class JobRunnerHarness {
         public List<ApiTypes.FileContent> files(
                 String token, String snapshotId, List<String> paths)
                 throws ApiException, IOException, InterruptedException {
-            CountDownLatch entered = filesEntered;
-            CountDownLatch release = filesRelease;
-            if (entered != null) {
-                filesEntered = null;
-                filesRelease = null;
-                entered.countDown();
-                awaitLatch(release);
+            LatchControl control = filesBlock.getAndSet(null);
+            if (control != null) {
+                control.entered().countDown();
+                awaitLatch(control.release());
             }
             if (filesFailure != null) throw filesFailure;
             return super.files(token, snapshotId, paths);
@@ -503,13 +562,11 @@ public final class JobRunnerHarness {
         }
 
         public void blockSnapshot(CountDownLatch entered, CountDownLatch release) {
-            snapshotEntered = entered;
-            snapshotRelease = release;
+            snapshotBlock.set(new LatchControl(entered, release));
         }
 
         public void blockFiles(CountDownLatch entered, CountDownLatch release) {
-            filesEntered = entered;
-            filesRelease = release;
+            filesBlock.set(new LatchControl(entered, release));
         }
 
         public void failSnapshot(RuntimeException failure) {
@@ -530,8 +587,7 @@ public final class JobRunnerHarness {
         private final List<Boolean> cancelMainFlags = new CopyOnWriteArrayList<>();
         private volatile RuntimeException reloadFailure;
         private volatile RuntimeException loadedFailure;
-        private volatile CountDownLatch cancelEntered;
-        private volatile CountDownLatch releaseCancel;
+        private final AtomicReference<LatchControl> cancelBlock = new AtomicReference<>();
 
         private TrackingSkriptBridge(Path root, boolean modern, HarnessScheduler scheduler) {
             super(root, modern);
@@ -561,20 +617,10 @@ public final class JobRunnerHarness {
                 @Override
                 public void cancel() {
                     cancelMainFlags.add(scheduler.isMainThread());
-                    CountDownLatch entered = cancelEntered;
-                    CountDownLatch release = releaseCancel;
-                    if (entered != null) {
-                        cancelEntered = null;
-                        releaseCancel = null;
-                        entered.countDown();
-                        try {
-                            if (!release.await(5, TimeUnit.SECONDS)) {
-                                throw new AssertionError("timed out waiting to release cancel");
-                            }
-                        } catch (InterruptedException exception) {
-                            Thread.currentThread().interrupt();
-                            throw new AssertionError(exception);
-                        }
+                    LatchControl control = cancelBlock.getAndSet(null);
+                    if (control != null) {
+                        control.entered().countDown();
+                        awaitLatch(control.release());
                     }
                     delegate.cancel();
                 }
@@ -612,8 +658,7 @@ public final class JobRunnerHarness {
         }
 
         public void blockNextCancel(CountDownLatch entered, CountDownLatch release) {
-            cancelEntered = entered;
-            releaseCancel = release;
+            cancelBlock.set(new LatchControl(entered, release));
         }
     }
 
@@ -734,7 +779,11 @@ public final class JobRunnerHarness {
         private volatile boolean rejectMainLater;
         private volatile boolean rejectAsync;
         private volatile boolean rejectAsyncLater;
-        private volatile int rejectionCount;
+        private volatile boolean submitThenThrowMain;
+        private volatile boolean submitThenThrowAsync;
+        private final AtomicInteger rejectionCount = new AtomicInteger();
+        private final AtomicReference<LatchControl> beforeMainSubmission = new AtomicReference<>();
+        private final AtomicReference<LatchControl> afterMainSubmission = new AtomicReference<>();
 
         private HarnessScheduler(MutableClock clock) {
             this.clock = clock;
@@ -747,14 +796,20 @@ public final class JobRunnerHarness {
 
         @Override
         public Handle runOnMain(Runnable task) {
+            awaitSubmission(beforeMainSubmission);
             if (rejectMain) throw rejection();
-            return schedule(task, 0L, true);
+            Handle handle = schedule(task, 0L, true);
+            awaitSubmission(afterMainSubmission);
+            if (submitThenThrowMain) throw rejection();
+            return handle;
         }
 
         @Override
         public Handle runAsync(Runnable task) {
             if (rejectAsync) throw rejection();
-            return schedule(task, 0L, false);
+            Handle handle = schedule(task, 0L, false);
+            if (submitThenThrowAsync) throw rejection();
+            return handle;
         }
 
         @Override
@@ -787,8 +842,16 @@ public final class JobRunnerHarness {
             return scheduled;
         }
 
+        private static void awaitSubmission(AtomicReference<LatchControl> reference) {
+            LatchControl control = reference.get();
+            if (control != null && reference.compareAndSet(control, null)) {
+                control.entered().countDown();
+                awaitLatch(control.release());
+            }
+        }
+
         private IllegalStateException rejection() {
-            rejectionCount++;
+            rejectionCount.incrementAndGet();
             return new IllegalStateException("scheduler rejected task");
         }
 
@@ -885,6 +948,16 @@ public final class JobRunnerHarness {
             for (ScheduledTask task : tasks) task.cancel();
         }
 
+        /** Cancel currently due async work without running it or advancing time. */
+        public synchronized void cancelDueAsyncTasks() {
+            long now = clock.millis();
+            for (ScheduledTask task : tasks) {
+                if (!task.main && !task.done && !task.cancelled && task.dueMs <= now) {
+                    task.cancel();
+                }
+            }
+        }
+
         public List<Throwable> taskFailures() {
             return List.copyOf(failures);
         }
@@ -905,8 +978,24 @@ public final class JobRunnerHarness {
             rejectAsyncLater = value;
         }
 
+        public void blockNextMainSubmission(CountDownLatch entered, CountDownLatch release) {
+            beforeMainSubmission.set(new LatchControl(entered, release));
+        }
+
+        public void blockNextMainAfterSubmission(CountDownLatch entered, CountDownLatch release) {
+            afterMainSubmission.set(new LatchControl(entered, release));
+        }
+
+        public void submitThenThrowMain(boolean value) {
+            submitThenThrowMain = value;
+        }
+
+        public void submitThenThrowAsync(boolean value) {
+            submitThenThrowAsync = value;
+        }
+
         public int rejections() {
-            return rejectionCount;
+            return rejectionCount.get();
         }
 
         private final class ScheduledTask implements Handle {
