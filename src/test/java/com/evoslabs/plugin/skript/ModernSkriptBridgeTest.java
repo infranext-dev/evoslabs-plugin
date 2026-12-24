@@ -1,0 +1,411 @@
+package com.evoslabs.plugin.skript;
+
+import ch.njol.skript.ScriptLoader.ScriptInfo;
+import ch.njol.skript.config.Config;
+import ch.njol.skript.config.Node;
+import ch.njol.skript.config.SimpleNode;
+import ch.njol.skript.log.LogEntry;
+import ch.njol.util.OpenCloseable;
+import com.evoslabs.plugin.skript.SkriptBridge.Diagnostic;
+import com.evoslabs.plugin.skript.SkriptBridge.ReloadHandle;
+import com.evoslabs.plugin.skript.SkriptBridge.ReloadReport;
+import com.evoslabs.plugin.skript.SkriptBridge.ReloadRequest;
+import com.evoslabs.plugin.testutil.FakeScheduler;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.skriptlang.skript.lang.script.Script;
+
+import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.logging.Level;
+
+import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class ModernSkriptBridgeTest {
+
+    private static final String SCRIPT = "scripts/hello.sk";
+    private static final String ALREADY_LOADED = "scripts/already.sk";
+
+    @TempDir
+    Path temp;
+
+    private FakeScheduler scheduler;
+    private FakeAccess access;
+    private ModernSkriptBridge bridge;
+
+    @BeforeEach
+    void setUp() throws Exception {
+        Files.createDirectories(temp.resolve("scripts"));
+        Files.writeString(temp.resolve(SCRIPT), "key: value\n");
+        scheduler = new FakeScheduler();
+        access = new FakeAccess(scheduler);
+        bridge = new ModernSkriptBridge(null, temp, scheduler, access);
+    }
+
+    @Test
+    void asyncReloadReturnsWithoutBlockingAndWorkerCompletionOnlySchedulesMainWork() {
+        ReloadHandle handle = bridge.reload(request(500));
+        boolean completedBeforeLoad = handle.completion().isDone();
+
+        int getLogBeforeWorker = access.capture.getLogCalls;
+        int stopBeforeWorker = access.capture.stopCalls;
+        int logAllBeforeWorker = access.logAllCalls;
+        completeLoadOnWorker();
+
+        assertAll(
+                () -> assertFalse(completedBeforeLoad, "reload completed while the fake loader was alive"),
+                () -> assertFalse(handle.completion().isDone()),
+                () -> assertEquals(0, access.loadFuture.getCalls, "plugin called a blocking future.get"),
+                () -> assertEquals(getLogBeforeWorker, access.capture.getLogCalls),
+                () -> assertEquals(stopBeforeWorker, access.capture.stopCalls),
+                () -> assertEquals(logAllBeforeWorker, access.logAllCalls),
+                () -> assertTrue(access.offMainCalls.isEmpty(), access.offMainCalls::toString)
+        );
+
+        scheduler.runMainTasks();
+        assertFalse(handle.completion().isDone(), "verification ran before its delay");
+        scheduler.advanceTime(499);
+        scheduler.runDueTasks();
+        assertFalse(handle.completion().isDone());
+        scheduler.advanceTime(1);
+        scheduler.runMainTasks();
+
+        ReloadReport report = handle.completion().getNow(null);
+        assertAll(
+                () -> assertNotNull(report),
+                () -> assertTrue(report.reloaded()),
+                () -> assertFalse(report.structured()),
+                () -> assertEquals(1, access.capture.getLogCalls),
+                () -> assertEquals(1, access.capture.stopCalls),
+                () -> assertEquals(1, access.logAllCalls),
+                () -> assertTrue(access.offMainCalls.isEmpty(), access.offMainCalls::toString)
+        );
+    }
+
+    @Test
+    void synchronousSkriptLoadStaysOnMainButVerificationIsDeferred() {
+        access.async = false;
+        access.completeInline = true;
+
+        ReloadHandle handle = bridge.reload(request(250));
+        boolean completedBeforeVerification = handle.completion().isDone();
+        scheduler.runMainTasks();
+        boolean completedBeforeDelay = handle.completion().isDone();
+        scheduler.advanceTime(249);
+        scheduler.runDueTasks();
+        boolean completedEarly = handle.completion().isDone();
+        scheduler.advanceTime(1);
+        scheduler.runMainTasks();
+
+        ReloadReport report = handle.completion().getNow(null);
+        assertAll(
+                () -> assertFalse(completedBeforeVerification),
+                () -> assertFalse(completedBeforeDelay),
+                () -> assertFalse(completedEarly),
+                () -> assertNotNull(report),
+                () -> assertTrue(report.structured()),
+                () -> assertEquals(1, access.loadCalls),
+                () -> assertEquals(List.of(true), access.loadMainFlags),
+                () -> assertEquals(0, access.loadFuture.getCalls),
+                () -> assertTrue(access.offMainCalls.isEmpty(), access.offMainCalls::toString)
+        );
+    }
+
+    @Test
+    void cancellationWhileLoaderIsAliveWaitsForTerminationAndCleansUpExactlyOnce() {
+        ReloadHandle handle = bridge.reload(request(5_000));
+        boolean completedWhileAlive = handle.completion().isDone();
+        int stopsWhileAlive = access.capture.stopCalls;
+
+        handle.cancel();
+        handle.cancel();
+        boolean completedOnCancellation = handle.completion().isDone();
+        completeLoadOnWorker();
+        scheduler.runMainTasks();
+        scheduler.advanceTime(5_000);
+        scheduler.runDueTasks();
+
+        assertAll(
+                () -> assertFalse(completedWhileAlive),
+                () -> assertEquals(0, stopsWhileAlive),
+                () -> assertFalse(completedOnCancellation),
+                () -> assertTrue(handle.completion().isDone()),
+                () -> assertFalse(handle.completion().isCompletedExceptionally()),
+                () -> assertEquals(1, access.capture.getLogCalls),
+                () -> assertEquals(1, access.capture.stopCalls),
+                () -> assertEquals(1, access.logAllCalls),
+                () -> assertEquals(0, scheduler.pendingTaskCount()),
+                () -> assertEquals(0, access.loadFuture.getCalls)
+        );
+    }
+
+    @Test
+    void cancellationDuringVerificationSkipsRemainingDelayAndCleansUpExactlyOnce() {
+        ReloadHandle handle = bridge.reload(request(5_000));
+        completeLoadOnWorker();
+        scheduler.runMainTasks();
+        boolean pendingDuringWindow = !handle.completion().isDone();
+        int stopsBeforeCancel = access.capture.stopCalls;
+
+        handle.cancel();
+        handle.cancel();
+        scheduler.runMainTasks();
+        boolean completedAfterMainCleanup = handle.completion().isDone();
+        scheduler.advanceTime(5_000);
+        scheduler.runDueTasks();
+
+        assertAll(
+                () -> assertTrue(pendingDuringWindow),
+                () -> assertEquals(0, stopsBeforeCancel),
+                () -> assertTrue(completedAfterMainCleanup),
+                () -> assertEquals(1, access.capture.getLogCalls),
+                () -> assertEquals(1, access.capture.stopCalls),
+                () -> assertEquals(1, access.logAllCalls),
+                () -> assertEquals(0, scheduler.pendingTaskCount()),
+                () -> assertEquals(0, access.loadFuture.getCalls)
+        );
+    }
+
+    @Test
+    void exceptionalLoadCompletionCleansUpOnMainWithDiagnostic() {
+        ReloadHandle handle = bridge.reload(request(0));
+        boolean completedWhileAlive = handle.completion().isDone();
+        int stopsWhileAlive = access.capture.stopCalls;
+        int getLogBeforeWorker = access.capture.getLogCalls;
+        int stopBeforeWorker = access.capture.stopCalls;
+        int logAllBeforeWorker = access.logAllCalls;
+
+        scheduler.setMainThread(false);
+        access.loadFuture.completeExceptionally(new IllegalStateException("boom"));
+        int getLogAfterWorker = access.capture.getLogCalls;
+        int stopAfterWorker = access.capture.stopCalls;
+        int logAllAfterWorker = access.logAllCalls;
+        scheduler.setMainThread(true);
+        scheduler.runMainTasks();
+
+        ReloadReport report = handle.completion().getNow(null);
+        assertAll(
+                () -> assertFalse(completedWhileAlive),
+                () -> assertEquals(0, stopsWhileAlive),
+                () -> assertEquals(getLogBeforeWorker, getLogAfterWorker),
+                () -> assertEquals(stopBeforeWorker, stopAfterWorker),
+                () -> assertEquals(logAllBeforeWorker, logAllAfterWorker),
+                () -> assertNotNull(report),
+                () -> assertTrue(report.diagnostics().stream().anyMatch(diagnostic ->
+                        diagnostic.path() == null
+                                && diagnostic.line() == null
+                                && "error".equals(diagnostic.severity())
+                                && diagnostic.message().contains("IllegalStateException: boom"))),
+                () -> assertEquals(1, access.capture.getLogCalls),
+                () -> assertEquals(1, access.capture.stopCalls),
+                () -> assertEquals(1, access.logAllCalls),
+                () -> assertTrue(access.offMainCalls.isEmpty(), access.offMainCalls::toString),
+                () -> assertEquals(0, access.loadFuture.getCalls)
+        );
+    }
+
+    @Test
+    void diagnosticsRetainManagedPathLineAndLoadedAfter() throws Exception {
+        Config scriptConfig = config(temp.resolve(SCRIPT));
+        Node node = node(scriptConfig, 37);
+        access.capture.entries.add(new LogEntry(Level.SEVERE, "bad syntax", node));
+        access.loaded = Set.of(new Script(config(temp.resolve(ALREADY_LOADED)), List.of()));
+        ReloadRequest request = new ReloadRequest(
+                List.of(SCRIPT), List.of(), List.of(SCRIPT, ALREADY_LOADED), false, 100);
+
+        ReloadHandle handle = bridge.reload(request);
+        completeLoadOnWorker();
+        scheduler.runMainTasks();
+        scheduler.advanceTime(100);
+        scheduler.runMainTasks();
+
+        ReloadReport report = handle.completion().getNow(null);
+        assertNotNull(report);
+        Diagnostic diagnostic = report.diagnostics().stream()
+                .filter(candidate -> "bad syntax".equals(candidate.message()))
+                .findFirst()
+                .orElseThrow();
+        assertAll(
+                () -> assertEquals(SCRIPT, diagnostic.path()),
+                () -> assertEquals(37, diagnostic.line()),
+                () -> assertEquals("error", diagnostic.severity()),
+                () -> assertEquals(Set.of(ALREADY_LOADED), report.loadedAfter()),
+                () -> assertEquals(1, access.loggedEntries.size()),
+                () -> assertSame(access.capture.entries.get(0), access.loggedEntries.get(0)),
+                () -> assertTrue(access.offMainCalls.isEmpty(), access.offMainCalls::toString)
+        );
+    }
+
+    @Test
+    void cancelAfterCompletionLeavesReportAndCleanupUnchanged() {
+        ReloadHandle handle = bridge.reload(request(0));
+        completeLoadOnWorker();
+        scheduler.runMainTasks();
+        ReloadReport report = handle.completion().getNow(null);
+        assertNotNull(report);
+        int stopCalls = access.capture.stopCalls;
+
+        handle.cancel();
+        scheduler.runMainTasks();
+
+        assertAll(
+                () -> assertSame(report, handle.completion().getNow(null)),
+                () -> assertEquals(stopCalls, access.capture.stopCalls),
+                () -> assertEquals(0, scheduler.pendingTaskCount())
+        );
+    }
+
+    @Test
+    void reloadRejectsAWorkerBeforeTouchingSkript() {
+        scheduler.setMainThread(false);
+
+        assertThrows(IllegalStateException.class, () -> bridge.reload(request(0)));
+        assertEquals(0, access.startCalls);
+        assertEquals(0, access.loadCalls);
+    }
+
+    private ReloadRequest request(long verifyWindowMs) {
+        return new ReloadRequest(
+                List.of(SCRIPT), List.of(), List.of(SCRIPT), false, verifyWindowMs);
+    }
+
+    private void completeLoadOnWorker() {
+        scheduler.setMainThread(false);
+        try {
+            access.loadFuture.complete(new ScriptInfo());
+        } finally {
+            scheduler.setMainThread(true);
+        }
+    }
+
+    private static Config config(Path file) throws Exception {
+        if (!Files.exists(file)) Files.writeString(file, "key: value\n");
+        return new Config(file.toFile(), false, false, ":");
+    }
+
+    private static Node node(Config config, int line) {
+        return new SimpleNode("key", "", line, config.getMainNode());
+    }
+
+    /** Records the old blocking call and returns so the mechanical RED cannot hang. */
+    private static final class TrackingFuture extends CompletableFuture<ScriptInfo> {
+        private int getCalls;
+
+        @Override
+        public ScriptInfo get() {
+            getCalls++;
+            return null;
+        }
+
+        @Override
+        public ScriptInfo get(long timeout, TimeUnit unit) {
+            getCalls++;
+            return null;
+        }
+    }
+
+    private static final class FakeCapture implements ModernSkriptBridge.LogCapture {
+        private final FakeScheduler scheduler;
+        private final FakeAccess access;
+        private final List<LogEntry> entries = new ArrayList<>();
+        private int getLogCalls;
+        private int stopCalls;
+
+        private FakeCapture(FakeScheduler scheduler, FakeAccess access) {
+            this.scheduler = scheduler;
+            this.access = access;
+        }
+
+        @Override
+        public Collection<LogEntry> getLog() {
+            access.record("getLog", scheduler);
+            getLogCalls++;
+            return new ArrayList<>(entries);
+        }
+
+        @Override
+        public void stop() {
+            access.record("stop", scheduler);
+            stopCalls++;
+        }
+    }
+
+    private static final class FakeAccess implements ModernSkriptBridge.SkriptAccess {
+        private final FakeScheduler scheduler;
+        private final TrackingFuture loadFuture = new TrackingFuture();
+        private final FakeCapture capture;
+        private final List<String> offMainCalls = new ArrayList<>();
+        private final List<Boolean> loadMainFlags = new ArrayList<>();
+        private final List<LogEntry> loggedEntries = new ArrayList<>();
+        private Set<Script> loaded = Set.of();
+        private boolean async = true;
+        private boolean completeInline;
+        private int startCalls;
+        private int loadCalls;
+        private int logAllCalls;
+
+        private FakeAccess(FakeScheduler scheduler) {
+            this.scheduler = scheduler;
+            this.capture = new FakeCapture(scheduler, this);
+        }
+
+        private void record(String call, FakeScheduler scheduler) {
+            if (!scheduler.isMainThread()) offMainCalls.add(call);
+        }
+
+        @Override
+        public Set<Script> loadedScripts() {
+            record("loadedScripts", scheduler);
+            return loaded;
+        }
+
+        @Override
+        public ScriptInfo unloadScripts(Set<Script> scripts) {
+            record("unloadScripts", scheduler);
+            return new ScriptInfo();
+        }
+
+        @Override
+        public CompletableFuture<ScriptInfo> loadScripts(Set<File> files, OpenCloseable closeable) {
+            record("loadScripts", scheduler);
+            loadCalls++;
+            loadMainFlags.add(scheduler.isMainThread());
+            if (completeInline) loadFuture.complete(new ScriptInfo());
+            return loadFuture;
+        }
+
+        @Override
+        public boolean isAsync() {
+            record("isAsync", scheduler);
+            return async;
+        }
+
+        @Override
+        public ModernSkriptBridge.LogCapture startRetainingLog() {
+            record("startRetainingLog", scheduler);
+            startCalls++;
+            return capture;
+        }
+
+        @Override
+        public void logAll(Collection<LogEntry> entries) {
+            record("logAll", scheduler);
+            logAllCalls++;
+            loggedEntries.addAll(entries);
+        }
+    }
+}

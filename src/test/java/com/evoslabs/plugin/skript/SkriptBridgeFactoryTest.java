@@ -340,7 +340,7 @@ class SkriptBridgeFactoryTest {
             }
 
             @Override
-            public ReloadReport reload(ReloadRequest request) {
+            public ReloadHandle reload(ReloadRequest request) {
                 return null;
             }
 

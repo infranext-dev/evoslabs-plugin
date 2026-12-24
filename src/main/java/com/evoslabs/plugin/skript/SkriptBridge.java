@@ -3,6 +3,7 @@ package com.evoslabs.plugin.skript;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 
 /** Performs the actual Skript unload/load work, on the main thread only. */
 public interface SkriptBridge {
@@ -28,7 +29,13 @@ public interface SkriptBridge {
      */
     Set<String> loadedManagedPaths(List<String> managedPaths);
 
-    ReloadReport reload(ReloadRequest request);
+    ReloadHandle reload(ReloadRequest request);
+
+    interface ReloadHandle {
+        CompletableFuture<ReloadReport> completion();
+
+        void cancel();
+    }
 
     /** True when the structured ScriptLoader API is available. */
     boolean modernApi();
@@ -37,7 +44,8 @@ public interface SkriptBridge {
             List<String> changed,
             List<String> removed,
             List<String> allManaged,
-            boolean fullReload
+            boolean fullReload,
+            long verifyWindowMs
     ) {
     }
 

@@ -214,33 +214,48 @@ public final class SyncJobRunner implements JobRunner {
         }
 
         ConsoleCapture capture = new ConsoleCapture();
-        SkriptBridge.ReloadReport report;
         try {
-            report = onMainThread(() -> {
+            SkriptBridge.ReloadHandle handle = onMainThread(() -> {
                 capture.start();
                 return bridge.reload(new SkriptBridge.ReloadRequest(
                         List.copyOf(plan.reload()),
                         List.copyOf(plan.unload()),
                         List.copyOf(allManaged),
-                        plan.fullReload()
+                        plan.fullReload(),
+                        settings.get().verifyWindowMs()
                 ));
+            });
+            handle.completion().whenComplete((report, throwable) -> {
+                Runnable completionTask = () -> {
+                    if (throwable != null) {
+                        capture.stop();
+                        ApiTypes.SyncResult result = failureResult(info, startedAt,
+                                "Skript reload failed: " + throwable.getMessage());
+                        finish(projectId, job, info, result, null);
+                        return;
+                    }
+                    try {
+                        complete(context, report, capture, files);
+                    } catch (Throwable failure) {
+                        plugin.getLogger().log(
+                                Level.WARNING, "Failed to finish the EvosLabs sync", failure);
+                        running.set(false);
+                    }
+                };
+                if (bridge.modernApi()) {
+                    // The modern handle already owns its verification window.
+                    scheduler.runOnMain(completionTask);
+                } else {
+                    // Temporary legacy console-capture compatibility until Task 10.
+                    scheduler.runOnMainLater(completionTask, settings.get().verifyWindowMs());
+                }
             });
         } catch (Throwable throwable) {
             capture.stop();
             ApiTypes.SyncResult result = failureResult(info, startedAt,
                     "Skript reload failed: " + throwable.getMessage());
             finish(projectId, job, info, result, null);
-            return;
         }
-
-        scheduler.runOnMainLater(() -> {
-            try {
-                complete(context, report, capture, files);
-            } catch (Throwable throwable) {
-                plugin.getLogger().log(Level.WARNING, "Failed to finish the EvosLabs sync", throwable);
-                running.set(false);
-            }
-        }, settings.get().verifyWindowMs());
     }
 
     // ── result ────────────────────────────────────────────────────────

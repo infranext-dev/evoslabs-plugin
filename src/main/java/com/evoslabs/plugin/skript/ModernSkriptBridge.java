@@ -7,7 +7,6 @@ import ch.njol.skript.log.LogEntry;
 import ch.njol.skript.log.RetainingLogHandler;
 import ch.njol.skript.log.SkriptLogger;
 import ch.njol.util.OpenCloseable;
-import org.bukkit.Bukkit;
 import org.skriptlang.skript.lang.script.Script;
 
 import java.io.File;
@@ -18,7 +17,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
 
 /**
@@ -28,20 +27,31 @@ import java.util.logging.Level;
  *
  * When the server enables asynchronous script loading, Skript parses on its
  * own threads and the thread-local handler cannot see those records; the
- * caller then merges in the console capture instead.
+ * caller then merges in the console capture instead. The handle completes after
+ * load termination and main-thread verification. With asynchronous loading
+ * disabled, Skript itself may still load synchronously on the calling thread.
  */
 final class ModernSkriptBridge implements SkriptBridge {
-
-    private static final long TIMEOUT_SECONDS = 60;
 
     private final SkriptContext context;
     private final Path managedRoot;
     private final PluginScheduler scheduler;
+    private final SkriptAccess access;
 
     ModernSkriptBridge(SkriptContext context, Path managedRoot, PluginScheduler scheduler) {
+        this(context, managedRoot, scheduler, new RealSkriptAccess());
+    }
+
+    ModernSkriptBridge(
+            SkriptContext context,
+            Path managedRoot,
+            PluginScheduler scheduler,
+            SkriptAccess access
+    ) {
         this.context = context;
         this.managedRoot = managedRoot;
         this.scheduler = scheduler;
+        this.access = access;
     }
 
     @Override
@@ -71,7 +81,7 @@ final class ModernSkriptBridge implements SkriptBridge {
         Path root = managedRoot();
         if (root == null) return loaded;
         try {
-            for (Script script : ScriptLoader.getLoadedScripts()) {
+            for (Script script : access.loadedScripts()) {
                 String path = relativePath(scriptFile(script), root);
                 if (path != null && wanted.contains(path)) loaded.add(path);
             }
@@ -83,13 +93,13 @@ final class ModernSkriptBridge implements SkriptBridge {
     }
 
     @Override
-    public ReloadReport reload(ReloadRequest request) {
-        if (!Bukkit.isPrimaryThread()) {
+    public ReloadHandle reload(ReloadRequest request) {
+        if (!scheduler.isMainThread()) {
             throw new IllegalStateException("Skript reload must run on the server thread");
         }
         Path root = managedRoot();
         if (root == null) {
-            return new ReloadReport(false, false, List.of(), Set.of(), true);
+            return completedHandle(new ReloadReport(false, false, List.of(), Set.of(), true));
         }
 
         List<String> loadPaths = request.fullReload() ? request.allManaged() : request.changed();
@@ -107,44 +117,202 @@ final class ModernSkriptBridge implements SkriptBridge {
             if (file.isFile()) files.add(file);
         }
 
-        List<Diagnostic> diagnostics = new ArrayList<>();
-        boolean reloaded = false;
-        RetainingLogHandler handler = SkriptLogger.startRetainingLog();
+        LogCapture handler = access.startRetainingLog();
+        ModernReloadHandle handle = new ModernReloadHandle(
+                request, root, handler, new ArrayList<>(), !files.isEmpty());
         try {
             if (!unload.isEmpty()) {
-                ScriptLoader.unloadScripts(unload);
-                reloaded = true;
+                access.unloadScripts(unload);
+                handle.reloaded = true;
             }
             if (!files.isEmpty()) {
                 CompletableFuture<ScriptInfo> future =
-                        ScriptLoader.loadScripts(files, OpenCloseable.EMPTY);
-                future.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
-                reloaded = true;
+                        access.loadScripts(files, OpenCloseable.EMPTY);
+                future.whenComplete((ignored, failure) ->
+                        scheduler.runOnMain(() -> handle.onLoadTerminated(failure)));
+            } else {
+                handle.onLoadTerminated(null);
             }
         } catch (Exception exception) {
-            diagnostics.add(new Diagnostic(null, null, "error",
-                    "Skript reload failed: " + describe(exception)));
+            handle.onLoadTerminated(exception);
+        }
+        return handle;
+    }
+
+    private static ReloadHandle completedHandle(ReloadReport report) {
+        CompletableFuture<ReloadReport> completion = CompletableFuture.completedFuture(report);
+        return new ReloadHandle() {
+            @Override
+            public CompletableFuture<ReloadReport> completion() {
+                return completion;
+            }
+
+            @Override
+            public void cancel() {
+                // No Skript work was started for this already-complete result.
+            }
+        };
+    }
+
+    /** Owns one load's verification and cleanup; Skript access stays on main. */
+    private final class ModernReloadHandle implements ReloadHandle {
+        private final CompletableFuture<ReloadReport> completion = new CompletableFuture<>();
+        private final Object stateLock = new Object();
+        private final AtomicBoolean cleanupStarted = new AtomicBoolean();
+        private final ReloadRequest request;
+        private final Path root;
+        private final LogCapture handler;
+        private final List<Diagnostic> diagnostics;
+        private final boolean loadAttempted;
+
+        /* Guarded by stateLock. */
+        private boolean loadTerminated;
+        private boolean cancelled;
+        private boolean cleanupScheduled;
+        private PluginScheduler.Handle verificationHandle;
+
+        /* Main-thread only. */
+        private boolean reloaded;
+        private boolean handlerStopAttempted;
+
+        private ModernReloadHandle(
+                ReloadRequest request,
+                Path root,
+                LogCapture handler,
+                List<Diagnostic> diagnostics,
+                boolean loadAttempted
+        ) {
+            this.request = request;
+            this.root = root;
+            this.handler = handler;
+            this.diagnostics = diagnostics;
+            this.loadAttempted = loadAttempted;
         }
 
-        Collection<LogEntry> entries = new ArrayList<>(handler.getLog());
-        handler.stop();
-        // Keep Skript's normal console output: a server admin who has not
-        // opened the EvosLabs dashboard must still see every parse error.
-        SkriptLogger.logAll(entries);
-        diagnostics.addAll(toDiagnostics(entries, root));
-
-        Set<String> loadedAfter = new LinkedHashSet<>();
-        for (String path : request.allManaged()) {
-            if (scriptFor(path) != null) loadedAfter.add(path);
+        @Override
+        public CompletableFuture<ReloadReport> completion() {
+            return completion;
         }
 
-        return new ReloadReport(
-                reloaded,
-                request.fullReload(),
-                dedupe(diagnostics),
-                loadedAfter,
-                !ScriptLoader.isAsync()
-        );
+        @Override
+        public void cancel() {
+            PluginScheduler.Handle verification;
+            boolean scheduleCleanup = false;
+            synchronized (stateLock) {
+                if (cancelled || completion.isDone()) return;
+                cancelled = true;
+                verification = verificationHandle;
+                verificationHandle = null;
+                if (loadTerminated && !cleanupScheduled) {
+                    cleanupScheduled = true;
+                    scheduleCleanup = true;
+                }
+            }
+            if (verification != null) verification.cancel();
+            if (scheduleCleanup) scheduler.runOnMain(this::finishOnMain);
+        }
+
+        /** Runs on main after the actual Skript future has terminated. */
+        private void onLoadTerminated(Throwable failure) {
+            if (!scheduler.isMainThread()) {
+                scheduler.runOnMain(() -> onLoadTerminated(failure));
+                return;
+            }
+            boolean scheduleVerification = false;
+            boolean scheduleCleanup = false;
+            synchronized (stateLock) {
+                if (loadTerminated) return;
+                loadTerminated = true;
+                if (failure != null) {
+                    diagnostics.add(new Diagnostic(null, null, "error",
+                            "Skript reload failed: " + describe(failure)));
+                } else if (loadAttempted) {
+                    reloaded = true;
+                }
+                if (cancelled) {
+                    if (!cleanupScheduled) {
+                        cleanupScheduled = true;
+                        scheduleCleanup = true;
+                    }
+                } else {
+                    scheduleVerification = true;
+                }
+            }
+            if (scheduleCleanup) scheduler.runOnMain(this::finishOnMain);
+            if (scheduleVerification) scheduleVerification();
+        }
+
+        private void scheduleVerification() {
+            PluginScheduler.Handle scheduled = scheduler.runOnMainLater(
+                    this::verificationDue, request.verifyWindowMs());
+            PluginScheduler.Handle toCancel = null;
+            boolean scheduleCleanup = false;
+            synchronized (stateLock) {
+                if (cancelled || completion.isDone()) {
+                    toCancel = scheduled;
+                    if (!completion.isDone() && !cleanupScheduled) {
+                        cleanupScheduled = true;
+                        scheduleCleanup = true;
+                    }
+                } else {
+                    verificationHandle = scheduled;
+                }
+            }
+            // Cancellation may have raced the delay being assigned.
+            if (toCancel != null) toCancel.cancel();
+            if (scheduleCleanup) scheduler.runOnMain(this::finishOnMain);
+        }
+
+        private void verificationDue() {
+            synchronized (stateLock) {
+                verificationHandle = null;
+                if (completion.isDone()) return;
+                cleanupScheduled = true;
+            }
+            finishOnMain();
+        }
+
+        private void finishOnMain() {
+            if (!scheduler.isMainThread()) {
+                scheduler.runOnMain(this::finishOnMain);
+                return;
+            }
+            if (!cleanupStarted.compareAndSet(false, true)) return;
+
+            ReloadReport report;
+            try {
+                Collection<LogEntry> entries = new ArrayList<>(handler.getLog());
+                handlerStopAttempted = true;
+                handler.stop();
+                // Keep Skript's normal console output visible to server admins.
+                access.logAll(entries);
+                diagnostics.addAll(toDiagnostics(entries, root));
+
+                Set<String> loadedAfter = new LinkedHashSet<>();
+                for (String path : request.allManaged()) {
+                    if (scriptFor(path) != null) loadedAfter.add(path);
+                }
+                report = new ReloadReport(
+                        reloaded,
+                        request.fullReload(),
+                        dedupe(diagnostics),
+                        loadedAfter,
+                        !access.isAsync()
+                );
+            } catch (Throwable throwable) {
+                if (!handlerStopAttempted) {
+                    handlerStopAttempted = true;
+                    try {
+                        handler.stop();
+                    } catch (Throwable stopFailure) {
+                        throwable.addSuppressed(stopFailure);
+                    }
+                }
+                completion.completeExceptionally(throwable);
+                return;
+            }
+            completion.complete(report);
+        }
     }
 
     private List<Diagnostic> toDiagnostics(Collection<LogEntry> entries, Path root) {
@@ -197,7 +365,7 @@ final class ModernSkriptBridge implements SkriptBridge {
         Path root = managedRoot();
         if (root == null) return null;
         try {
-            for (Script script : ScriptLoader.getLoadedScripts()) {
+            for (Script script : access.loadedScripts()) {
                 if (projectPath.equals(relativePath(scriptFile(script), root))) return script;
             }
         } catch (RuntimeException ignored) {
@@ -228,12 +396,73 @@ final class ModernSkriptBridge implements SkriptBridge {
         return root.resolve(projectPath).toFile();
     }
 
-    private String describe(Exception exception) {
-        if (exception instanceof java.util.concurrent.TimeoutException) {
-            return "timed out after " + TIMEOUT_SECONDS + " seconds";
-        }
-        Throwable cause = exception.getCause() != null ? exception.getCause() : exception;
+    private String describe(Throwable throwable) {
+        Throwable cause = throwable.getCause() != null ? throwable.getCause() : throwable;
         return cause.getClass().getSimpleName()
                 + (cause.getMessage() == null ? "" : ": " + cause.getMessage());
+    }
+
+    /** Internal boundary that keeps deterministic tests off static Skript state. */
+    interface LogCapture {
+        Collection<LogEntry> getLog();
+
+        void stop();
+    }
+
+    interface SkriptAccess {
+        Set<Script> loadedScripts();
+
+        ScriptInfo unloadScripts(Set<Script> scripts);
+
+        CompletableFuture<ScriptInfo> loadScripts(Set<File> files, OpenCloseable closeable);
+
+        boolean isAsync();
+
+        LogCapture startRetainingLog();
+
+        void logAll(Collection<LogEntry> entries);
+    }
+
+    private static final class RealSkriptAccess implements SkriptAccess {
+        @Override
+        public Set<Script> loadedScripts() {
+            return ScriptLoader.getLoadedScripts();
+        }
+
+        @Override
+        public ScriptInfo unloadScripts(Set<Script> scripts) {
+            return ScriptLoader.unloadScripts(scripts);
+        }
+
+        @Override
+        public CompletableFuture<ScriptInfo> loadScripts(Set<File> files, OpenCloseable closeable) {
+            return ScriptLoader.loadScripts(files, closeable);
+        }
+
+        @Override
+        public boolean isAsync() {
+            return ScriptLoader.isAsync();
+        }
+
+        @Override
+        public LogCapture startRetainingLog() {
+            RetainingLogHandler handler = SkriptLogger.startRetainingLog();
+            return new LogCapture() {
+                @Override
+                public Collection<LogEntry> getLog() {
+                    return handler.getLog();
+                }
+
+                @Override
+                public void stop() {
+                    handler.stop();
+                }
+            };
+        }
+
+        @Override
+        public void logAll(Collection<LogEntry> entries) {
+            SkriptLogger.logAll(entries);
+        }
     }
 }

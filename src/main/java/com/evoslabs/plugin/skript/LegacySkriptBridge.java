@@ -6,6 +6,7 @@ import org.bukkit.command.ConsoleCommandSender;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 
 /**
  * Older Skript (before the ScriptLoader reload API): reload through the same
@@ -52,7 +53,7 @@ final class LegacySkriptBridge implements SkriptBridge {
     }
 
     @Override
-    public ReloadReport reload(ReloadRequest request) {
+    public ReloadHandle reload(ReloadRequest request) {
         boolean fullReload = request.fullReload() || !request.removed().isEmpty();
         ConsoleCommandSender console = Bukkit.getConsoleSender();
         boolean reloaded = false;
@@ -67,7 +68,19 @@ final class LegacySkriptBridge implements SkriptBridge {
             }
         }
 
-        return new ReloadReport(reloaded, fullReload, List.of(), Set.of(), false);
+        ReloadReport report = new ReloadReport(reloaded, fullReload, List.of(), Set.of(), false);
+        CompletableFuture<ReloadReport> completion = CompletableFuture.completedFuture(report);
+        return new ReloadHandle() {
+            @Override
+            public CompletableFuture<ReloadReport> completion() {
+                return completion;
+            }
+
+            @Override
+            public void cancel() {
+                // Legacy command execution has already finished synchronously.
+            }
+        };
     }
 
     /**
