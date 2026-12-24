@@ -11,17 +11,26 @@ import com.evoslabs.plugin.sync.SyncJobRunner;
 import com.evoslabs.plugin.sync.SyncStateStore;
 import com.evoslabs.plugin.util.PluginScheduler;
 
+import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.net.URI;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.WatchEvent;
+import java.nio.file.WatchService;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Logger;
 
@@ -51,6 +60,9 @@ public final class JobRunnerHarness {
     private final List<ConsoleCapture> captures = new CopyOnWriteArrayList<>();
     private final SyncJobRunner runner;
     private final ApiTypes.ServerInfo info;
+    private final AtomicInteger fingerprintCalls = new AtomicInteger();
+    private final Map<Integer, FingerprintControl> fingerprintControls = new ConcurrentHashMap<>();
+    private volatile Path managedRoot;
 
     public JobRunnerHarness() {
         this(createTempDirectory());
@@ -62,6 +74,7 @@ public final class JobRunnerHarness {
 
     public JobRunnerHarness(Path temp, long reloadTimeoutMs, long verifyWindowMs, boolean modern) {
         this.temp = temp;
+        this.managedRoot = temp;
         try {
             Files.createDirectories(temp);
         } catch (IOException exception) {
@@ -109,8 +122,8 @@ public final class JobRunnerHarness {
                 () -> api,
                 temp.resolve("backups"),
                 clock,
-                current -> new SyncJobRunner.BridgeSession(bridge, temp),
-                () -> info,
+                current -> new SyncJobRunner.BridgeSession(bridge, managedRoot),
+                this::captureFingerprint,
                 () -> {
                     ConsoleCapture capture = new ConsoleCapture(logger);
                     captures.add(capture);
@@ -146,6 +159,34 @@ public final class JobRunnerHarness {
 
     public Path temp() {
         return temp;
+    }
+
+    public void useManagedRoot(Path path) {
+        managedRoot = path;
+    }
+
+    public void controlFingerprint(
+            int call,
+            CountDownLatch entered,
+            CountDownLatch release,
+            RuntimeException failure
+    ) {
+        fingerprintControls.put(call, new FingerprintControl(entered, release, failure));
+    }
+
+    private ApiTypes.ServerInfo captureFingerprint() {
+        int call = fingerprintCalls.incrementAndGet();
+        FingerprintControl control = fingerprintControls.get(call);
+        if (control != null) {
+            control.entered().countDown();
+            awaitLatch(control.release());
+            if (control.failure() != null) throw control.failure();
+        }
+        return info;
+    }
+
+    public int fingerprintCalls() {
+        return fingerprintCalls.get();
     }
 
     public List<ConsoleCapture> captures() {
@@ -268,6 +309,10 @@ public final class JobRunnerHarness {
         scheduler.advanceTime(millis);
     }
 
+    public long clockMillis() {
+        return clock.millis();
+    }
+
     public void completeReloadSuccessfully() {
         bridge.completeReloadSuccessfully();
     }
@@ -350,6 +395,24 @@ public final class JobRunnerHarness {
         return scheduler.rejections();
     }
 
+    private record FingerprintControl(
+            CountDownLatch entered,
+            CountDownLatch release,
+            RuntimeException failure
+    ) {
+    }
+
+    private static void awaitLatch(CountDownLatch latch) {
+        try {
+            if (!latch.await(5, TimeUnit.SECONDS)) {
+                throw new AssertionError("timed out waiting for test latch");
+            }
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(exception);
+        }
+    }
+
     private static Path createTempDirectory() {
         try {
             return Files.createTempDirectory("evoslabs-job-runner-");
@@ -384,20 +447,41 @@ public final class JobRunnerHarness {
     public static final class ControllableApi extends FakeEvosApi {
         private final Thread mainThread = Thread.currentThread();
         private final List<Boolean> postMainFlags = new CopyOnWriteArrayList<>();
+        private final List<String> postThreadNames = new CopyOnWriteArrayList<>();
         private volatile RuntimeException snapshotFailure;
         private volatile RuntimeException filesFailure;
+        private volatile CountDownLatch snapshotEntered;
+        private volatile CountDownLatch snapshotRelease;
+        private volatile CountDownLatch filesEntered;
+        private volatile CountDownLatch filesRelease;
 
         @Override
-        public synchronized ApiTypes.Snapshot snapshot(String token)
+        public ApiTypes.Snapshot snapshot(String token)
                 throws ApiException, IOException, InterruptedException {
+            CountDownLatch entered = snapshotEntered;
+            CountDownLatch release = snapshotRelease;
+            if (entered != null) {
+                snapshotEntered = null;
+                snapshotRelease = null;
+                entered.countDown();
+                awaitLatch(release);
+            }
             if (snapshotFailure != null) throw snapshotFailure;
             return super.snapshot(token);
         }
 
         @Override
-        public synchronized List<ApiTypes.FileContent> files(
+        public List<ApiTypes.FileContent> files(
                 String token, String snapshotId, List<String> paths)
                 throws ApiException, IOException, InterruptedException {
+            CountDownLatch entered = filesEntered;
+            CountDownLatch release = filesRelease;
+            if (entered != null) {
+                filesEntered = null;
+                filesRelease = null;
+                entered.countDown();
+                awaitLatch(release);
+            }
             if (filesFailure != null) throw filesFailure;
             return super.files(token, snapshotId, paths);
         }
@@ -406,11 +490,26 @@ public final class JobRunnerHarness {
         public synchronized void postResult(String token, String jobId, ApiTypes.SyncResult result)
                 throws ApiException, IOException, InterruptedException {
             postMainFlags.add(Thread.currentThread() == mainThread);
+            postThreadNames.add(Thread.currentThread().getName());
             super.postResult(token, jobId, result);
         }
 
         public List<Boolean> postMainFlags() {
             return List.copyOf(postMainFlags);
+        }
+
+        public List<String> postThreadNames() {
+            return List.copyOf(postThreadNames);
+        }
+
+        public void blockSnapshot(CountDownLatch entered, CountDownLatch release) {
+            snapshotEntered = entered;
+            snapshotRelease = release;
+        }
+
+        public void blockFiles(CountDownLatch entered, CountDownLatch release) {
+            filesEntered = entered;
+            filesRelease = release;
         }
 
         public void failSnapshot(RuntimeException failure) {
@@ -515,6 +614,105 @@ public final class JobRunnerHarness {
         public void blockNextCancel(CountDownLatch entered, CountDownLatch release) {
             cancelEntered = entered;
             releaseCancel = release;
+        }
+    }
+
+    /**
+     * Blocks a selected {@link Path#normalize()} call, then returns the raw
+     * delegate path. PathGuard calls toAbsolutePath().normalize() before every
+     * resolution, so call two is the fileSyncer.apply resolution after call one
+     * in diskHashes. No filesystem operation is executed on this wrapper.
+     */
+    public static Path blockingNormalize(
+            Path delegate,
+            int blockCall,
+            CountDownLatch entered,
+            CountDownLatch release
+    ) {
+        return new BlockingNormalizePath(delegate, blockCall, entered, release);
+    }
+
+    private static final class BlockingNormalizePath implements Path {
+        private final Path delegate;
+        private final int blockCall;
+        private final CountDownLatch entered;
+        private final CountDownLatch release;
+        private final AtomicInteger normalizations = new AtomicInteger();
+
+        private BlockingNormalizePath(
+                Path delegate,
+                int blockCall,
+                CountDownLatch entered,
+                CountDownLatch release
+        ) {
+            this.delegate = delegate.toAbsolutePath();
+            this.blockCall = blockCall;
+            this.entered = entered;
+            this.release = release;
+        }
+
+        @Override
+        public Path toAbsolutePath() {
+            return this;
+        }
+
+        @Override
+        public Path normalize() {
+            if (normalizations.incrementAndGet() == blockCall) {
+                entered.countDown();
+                awaitLatch(release);
+            }
+            return delegate.normalize();
+        }
+
+        private static Path unwrap(Path path) {
+            return path instanceof BlockingNormalizePath wrapper ? wrapper.delegate : path;
+        }
+
+        @Override public java.nio.file.FileSystem getFileSystem() { return delegate.getFileSystem(); }
+        @Override public boolean isAbsolute() { return delegate.isAbsolute(); }
+        @Override public Path getRoot() { return delegate.getRoot(); }
+        @Override public Path getFileName() { return delegate.getFileName(); }
+        @Override public Path getParent() { return delegate.getParent(); }
+        @Override public int getNameCount() { return delegate.getNameCount(); }
+        @Override public Path getName(int index) { return delegate.getName(index); }
+        @Override public Path subpath(int beginIndex, int endIndex) { return delegate.subpath(beginIndex, endIndex); }
+        @Override public boolean startsWith(Path other) { return delegate.startsWith(unwrap(other)); }
+        @Override public boolean startsWith(String other) { return delegate.startsWith(other); }
+        @Override public boolean endsWith(Path other) { return delegate.endsWith(unwrap(other)); }
+        @Override public boolean endsWith(String other) { return delegate.endsWith(other); }
+        @Override public Path resolve(Path other) { return delegate.resolve(unwrap(other)); }
+        @Override public Path resolve(String other) { return delegate.resolve(other); }
+        @Override public Path resolveSibling(Path other) { return delegate.resolveSibling(unwrap(other)); }
+        @Override public Path resolveSibling(String other) { return delegate.resolveSibling(other); }
+        @Override public Path relativize(Path other) { return delegate.relativize(unwrap(other)); }
+        @Override public URI toUri() { return delegate.toUri(); }
+        @Override public Path toRealPath(LinkOption... options) throws IOException { return delegate.toRealPath(options); }
+        @Override public File toFile() { return delegate.toFile(); }
+
+        @Override
+        public java.nio.file.WatchKey register(
+                WatchService watcher,
+                WatchEvent.Kind<?>[] events,
+                WatchEvent.Modifier... modifiers
+        ) throws IOException {
+            return delegate.register(watcher, events, modifiers);
+        }
+
+        @Override
+        public java.nio.file.WatchKey register(WatchService watcher, WatchEvent.Kind<?>... events)
+                throws IOException {
+            return delegate.register(watcher, events);
+        }
+
+        @Override public Iterator<Path> iterator() { return delegate.iterator(); }
+        @Override public int compareTo(Path other) { return delegate.compareTo(unwrap(other)); }
+        @Override public String toString() { return delegate.toString(); }
+        @Override public int hashCode() { return delegate.hashCode(); }
+
+        @Override
+        public boolean equals(Object other) {
+            return other instanceof Path path && delegate.equals(unwrap(path));
         }
     }
 

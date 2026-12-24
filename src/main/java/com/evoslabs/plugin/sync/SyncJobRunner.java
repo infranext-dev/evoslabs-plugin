@@ -125,6 +125,18 @@ public final class SyncJobRunner implements JobRunner {
     @Override
     public RunResult run(String projectId, ApiTypes.JobRef job, String token) {
         JobContext context = new JobContext(projectId, job, token, clock.millis());
+
+        // Complete claim-time capture before publishing the context to the
+        // active/handoff slots. A finalizer can therefore never promote a
+        // context whose info or claimFailure is still being computed.
+        try {
+            ApiTypes.ServerInfo captured = fingerprint.get();
+            context.info = captured == null ? emptyInfo() : captured;
+        } catch (Throwable throwable) {
+            context.info = emptyInfo();
+            context.claimFailure = throwable;
+        }
+
         boolean activate = false;
         synchronized (lifecycleLock) {
             if (closed.get()) return RunResult.CLOSED;
@@ -143,15 +155,7 @@ public final class SyncJobRunner implements JobRunner {
             }
         }
 
-        // Capture all claim-time values before any initial main scheduling.
-        // In particular, do not replace token with a later tokenStore.read().
-        try {
-            ApiTypes.ServerInfo captured = fingerprint.get();
-            context.info = captured == null ? emptyInfo() : captured;
-        } catch (Throwable throwable) {
-            context.info = emptyInfo();
-            context.claimFailure = throwable;
-        }
+        // In particular, never replace the claimed token with tokenStore.read().
         if (activate) activate(context);
         return RunResult.ACCEPTED;
     }
@@ -226,7 +230,7 @@ public final class SyncJobRunner implements JobRunner {
         }
         scheduleTimeout(context);
         if (context.terminal.get()) return;
-        submitMain(context, () -> resolveBridgeOnMain(context), true);
+        submitMain(context, () -> runPreparation(context, () -> resolveBridgeOnMain(context)), true);
     }
 
     private void scheduleTimeout(JobContext context) {
@@ -235,9 +239,10 @@ public final class SyncJobRunner implements JobRunner {
             PluginScheduler.Handle handle = scheduler.runAsyncLater(() -> onTimeout(context), delay);
             track(context, handle, true);
         } catch (RuntimeException rejection) {
-            // A missing timeout submission must not strand an accepted job.
-            // Arbitrate it exactly like a deadline event; live work still waits.
-            onTimeout(context);
+            // Submission failure is not evidence that the deadline elapsed.
+            // Preserve the scheduler/preparation failure through the same
+            // terminal arbitration; actual deadline checks still call onTimeout.
+            failPreparation(context, rejection);
         }
     }
 
@@ -280,7 +285,7 @@ public final class SyncJobRunner implements JobRunner {
             failValidation(context, "Skript's scripts folder is not available.");
             return;
         }
-        submitAsync(context, () -> prepareHttp(context), true);
+        submitAsync(context, () -> runPreparation(context, () -> prepareHttp(context)), true);
     }
 
     private BridgeSession openBridge(JobContext context) throws Exception {
@@ -339,7 +344,7 @@ public final class SyncJobRunner implements JobRunner {
             failPreparation(context, throwable);
             return;
         }
-        submitMain(context, () -> loadedPathsOnMain(context), true);
+        submitMain(context, () -> runPreparation(context, () -> loadedPathsOnMain(context)), true);
     }
 
     private void loadedPathsOnMain(JobContext context) {
@@ -360,7 +365,7 @@ public final class SyncJobRunner implements JobRunner {
                 return;
             }
         }
-        submitAsync(context, () -> planAndWrite(context), true);
+        submitAsync(context, () -> runPreparation(context, () -> planAndWrite(context)), true);
     }
 
     private void planAndWrite(JobContext context) {
@@ -400,6 +405,9 @@ public final class SyncJobRunner implements JobRunner {
                     plan.delete(),
                     plan.backups()
             );
+            // Close may have been requested while apply was blocked. Do not
+            // build a result or submit reload work after that callback exits.
+            if (!preparationActive(context)) return;
         } catch (Throwable throwable) {
             failPreparation(context, throwable);
             return;
@@ -574,7 +582,11 @@ public final class SyncJobRunner implements JobRunner {
                 // this main-only task on the calling worker.
                 handle = scheduler.runOnMain(completionTask);
             }
-            track(context, handle, false);
+            // Modern/immediate completion is a convergence path and must not
+            // be cancelled by close. Only the temporary legacy verification
+            // delay is cancellable; close can drain its already-fired task.
+            boolean cancelOnClose = !context.modern && !closed.get();
+            track(context, handle, cancelOnClose);
         } catch (RuntimeException rejection) {
             if (scheduler.isMainThread()) {
                 completionTask.run();
@@ -661,6 +673,7 @@ public final class SyncJobRunner implements JobRunner {
     /** Caller may hold context.lock; no main-only call is made by this method. */
     private void failPreparationLocked(JobContext context, Throwable throwable) {
         if (context.terminal.get()) return;
+        if (context.closeRequested) recordDeferredFailure(context, throwable);
         if (isLiveReload(context)) {
             recordDeferredFailure(context, throwable);
             cancelHandleOffMain(context);
@@ -672,6 +685,7 @@ public final class SyncJobRunner implements JobRunner {
 
     private void failReloadStart(JobContext context, Throwable throwable) {
         if (context.terminal.get()) return;
+        if (context.closeRequested) recordDeferredFailure(context, throwable);
         if (isLiveReload(context)) {
             recordDeferredFailure(context, throwable);
             cancelHandleOffMain(context);
@@ -683,6 +697,9 @@ public final class SyncJobRunner implements JobRunner {
 
     private void failValidation(JobContext context, String message) {
         if (context.terminal.get()) return;
+        if (context.closeRequested) {
+            recordDeferredFailure(context, new IllegalStateException(message));
+        }
         if (isLiveReload(context)) {
             recordDeferredFailure(context, new IllegalStateException(message));
             cancelHandleOffMain(context);
@@ -724,10 +741,18 @@ public final class SyncJobRunner implements JobRunner {
             boolean updateState
     ) {
         boolean deferLiveReload = false;
+        boolean deferClose = false;
         Throwable deferredFailure = null;
         synchronized (context.lock) {
             if (context.terminal.get() || context.phase == Phase.TERMINATED) return;
-            if (context.phase == Phase.STARTED
+            if (context.closeRequested
+                    && context.phase == Phase.SCHEDULED
+                    && context.preparationInFlight > 0) {
+                // Close cannot terminal-finalize or POST until every accepted
+                // preparation callback has exited. endPreparation retries this
+                // same arbitration after the last callback leaves.
+                deferClose = true;
+            } else if (context.phase == Phase.STARTED
                     && context.completionTask == null
                     && !(context.startCallFinished && context.handle == null)) {
                 // A preparation/close/timeout failure may race the start
@@ -748,6 +773,7 @@ public final class SyncJobRunner implements JobRunner {
                 deferredFailure = context.deferredFailure;
             }
         }
+        if (deferClose) return;
         if (deferLiveReload) {
             cancelHandleOffMain(context);
             return;
@@ -767,6 +793,10 @@ public final class SyncJobRunner implements JobRunner {
             }
         }
         if (!result.errors.isEmpty()) result.ok = false;
+        // Preserve complete state-affecting error information before the
+        // wire payload is truncated. updateState must not recompute clean
+        // paths from only the first 200 diagnostics.
+        context.finalErrorSummary = ErrorSummary.from(result.errors);
         boundDiagnostics(result);
         context.finalResult = result;
         context.finalReport = report;
@@ -781,15 +811,15 @@ public final class SyncJobRunner implements JobRunner {
         } catch (RuntimeException rejection) {
             // The finalizer contains no Skript/retention/main-only call. On an
             // off-main worker it runs directly as required. If submission is
-            // rejected while on main, use a tracked daemon worker rather than
-            // performing network/state I/O on the server thread.
+            // rejected while on main, use a daemon fallback worker rather than
+            // performing network/state I/O on the server thread. Drain ownership
+            // remains the context's terminated future and the runner close future.
             if (!scheduler.isMainThread()) {
                 finalize(context);
                 return;
             }
             Thread fallback = new Thread(() -> finalize(context), "evoslabs-sync-finalizer");
             fallback.setDaemon(true);
-            context.finalizerThread = fallback;
             try {
                 fallback.start();
             } catch (Throwable failure) {
@@ -880,20 +910,33 @@ public final class SyncJobRunner implements JobRunner {
     }
 
     private void failNotStarted(JobContext context) {
-        context.closeRequested = true;
+        synchronized (context.lock) {
+            // New preparation callbacks are rejected once this flag is set;
+            // existing callbacks are counted and must exit before finishOnce.
+            context.closeRequested = true;
+        }
         cancelScheduled(context);
         closeCapture(context);
-        if (context.terminal.get()) return;
-        String message = context.claimFailure != null
-                ? "The plugin could not complete the sync: " + describe(context.claimFailure)
-                : "Sync runner closed before the job started";
+        synchronized (context.lock) {
+            if (context.terminal.get() || context.preparationInFlight > 0) return;
+        }
+        String message;
+        if (context.claimFailure != null) {
+            message = "The plugin could not complete the sync: " + describe(context.claimFailure);
+        } else if (context.deferredFailure != null) {
+            message = "The plugin could not complete the sync: " + describe(context.deferredFailure);
+        } else {
+            message = "Sync runner closed before the job started";
+        }
         finishOnce(context, failureResult(context, message), null);
     }
 
     // ── close draining ───────────────────────────────────────────────
 
     private void requestClose(JobContext context) {
-        context.closeRequested = true;
+        synchronized (context.lock) {
+            context.closeRequested = true;
+        }
         cancelScheduled(context);
         closeCapture(context);
         if (context.terminal.get()) return;
@@ -911,11 +954,29 @@ public final class SyncJobRunner implements JobRunner {
                 failValidation(context, "Sync runner close was rejected: " + describe(rejection));
             } else {
                 // Do not invoke main-shutdown ReloadHandle.cancel off-main.
-                // Actual completion can still converge; a repeated main close
-                // remains the safe retry for deferred bridge cleanup.
+                // If actual completion already fired, its pending main task is
+                // not the only remaining convergence path: finish through the
+                // same off-main terminal arbitration now. Live work still waits.
                 recordDeferredFailure(context, rejection);
+                convergeFiredCompletionOffMain(context, rejection);
             }
         }
+    }
+
+    private void convergeFiredCompletionOffMain(JobContext context, RuntimeException rejection) {
+        if (scheduler.isMainThread() || context.terminal.get() || context.completionTask == null) return;
+        SkriptBridge.ReloadHandle handle = context.handle;
+        if (handle == null) return;
+        try {
+            if (!handle.completion().isDone()) return;
+        } catch (Throwable failure) {
+            recordDeferredFailure(context, failure);
+            return;
+        }
+        // onReloadComplete published completionTask only after the handle
+        // fired. CAS arbitration with any already-running main task happens in
+        // rejectCompletionOffMain/completeAfterReload; no main-only work runs here.
+        rejectCompletionOffMain(context, rejection);
     }
 
     private void closeOnMain(JobContext context) {
@@ -966,7 +1027,7 @@ public final class SyncJobRunner implements JobRunner {
 
     private void track(JobContext context, PluginScheduler.Handle handle, boolean cancelOnClose) {
         if (handle == null) return;
-        context.scheduledHandles.add(handle);
+        if (cancelOnClose) context.scheduledHandles.add(handle);
         if (context.terminal.get() || (cancelOnClose && closed.get())) {
             try {
                 handle.cancel();
@@ -1053,7 +1114,6 @@ public final class SyncJobRunner implements JobRunner {
         }
 
         result.ok = result.errors.isEmpty();
-        boundDiagnostics(result);
         return result;
     }
 
@@ -1066,13 +1126,11 @@ public final class SyncJobRunner implements JobRunner {
         state.projectId = context.projectId;
         state.skriptVersion = context.info.skriptVersion;
 
-        Set<String> errorPaths = new LinkedHashSet<>();
-        boolean unattributedError = false;
-        for (ApiTypes.Diagnostic error : result.errors) {
-            if (!"error".equals(error.severity)) continue;
-            if (error.path == null) unattributedError = true;
-            else errorPaths.add(error.path);
-        }
+        ErrorSummary summary = context.finalErrorSummary != null
+                ? context.finalErrorSummary
+                : ErrorSummary.from(result.errors);
+        Set<String> errorPaths = summary.errorPaths();
+        boolean unattributedError = summary.unattributedError();
 
         for (ApiTypes.FileEntry remote : context.snapshot.files) {
             SyncState.FileState file = state.ensure(remote.path);
@@ -1137,6 +1195,33 @@ public final class SyncJobRunner implements JobRunner {
     }
 
     // ── helpers ──────────────────────────────────────────────────────
+
+    /** Tracks the complete callback, including snapshot/files/fileSyncer I/O. */
+    private void runPreparation(JobContext context, Runnable callback) {
+        synchronized (context.lock) {
+            if (context.terminal.get() || context.phase != Phase.SCHEDULED
+                    || context.closeRequested || closed.get()) {
+                return;
+            }
+            context.preparationInFlight++;
+        }
+        try {
+            callback.run();
+        } finally {
+            endPreparation(context);
+        }
+    }
+
+    private void endPreparation(JobContext context) {
+        boolean finishClose = false;
+        synchronized (context.lock) {
+            if (context.preparationInFlight > 0) context.preparationInFlight--;
+            finishClose = context.preparationInFlight == 0
+                    && context.closeRequested
+                    && !context.terminal.get();
+        }
+        if (finishClose) failNotStarted(context);
+    }
 
     private boolean preparationActive(JobContext context) {
         if (context.terminal.get() || context.phase != Phase.SCHEDULED
@@ -1294,6 +1379,24 @@ public final class SyncJobRunner implements JobRunner {
         }
     }
 
+    /** Complete state-affecting diagnostics captured before payload truncation. */
+    private record ErrorSummary(Set<String> errorPaths, boolean unattributedError) {
+        private ErrorSummary {
+            errorPaths = Set.copyOf(errorPaths);
+        }
+
+        private static ErrorSummary from(List<ApiTypes.Diagnostic> diagnostics) {
+            Set<String> errorPaths = new LinkedHashSet<>();
+            boolean unattributedError = false;
+            for (ApiTypes.Diagnostic diagnostic : diagnostics) {
+                if (!"error".equals(diagnostic.severity)) continue;
+                if (diagnostic.path == null) unattributedError = true;
+                else errorPaths.add(diagnostic.path);
+            }
+            return new ErrorSummary(errorPaths, unattributedError);
+        }
+    }
+
     private enum Phase {
         SCHEDULED,
         STARTED,
@@ -1318,6 +1421,9 @@ public final class SyncJobRunner implements JobRunner {
         final CompletableFuture<Void> terminated = new CompletableFuture<>();
         final Set<PluginScheduler.Handle> scheduledHandles = ConcurrentHashMap.newKeySet();
         final Object lock = new Object();
+
+        /* Guarded by lock. */
+        int preparationInFlight;
 
         volatile Phase phase = Phase.SCHEDULED;
         volatile long startedAt;
@@ -1347,8 +1453,8 @@ public final class SyncJobRunner implements JobRunner {
         volatile Runnable completionTask;
         volatile ApiTypes.SyncResult finalResult;
         volatile SkriptBridge.ReloadReport finalReport;
+        volatile ErrorSummary finalErrorSummary;
         volatile boolean updateStateOnFinalize;
-        volatile Thread finalizerThread;
 
         JobContext(String projectId, ApiTypes.JobRef job, String token, long claimedAt) {
             this.projectId = projectId;
