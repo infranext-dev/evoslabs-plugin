@@ -116,3 +116,18 @@ tasks {
         }
     }
 }
+
+tasks.jar {
+    archiveClassifier.set("plain")
+}
+
+tasks.shadowJar {
+    archiveBaseName.set("EvosLabs")
+    archiveClassifier.set("")
+    relocate("com.google.gson", "com.evoslabs.plugin.libs.gson")
+    dependencies {
+        include(dependency("com.google.code.gson:gson:2.14.0"))
+    }
+}
+
+tasks.build { dependsOn(tasks.shadowJar) }

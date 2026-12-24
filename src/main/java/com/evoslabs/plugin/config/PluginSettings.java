@@ -1,6 +1,7 @@
 package com.evoslabs.plugin.config;
 
-import org.bukkit.configuration.file.FileConfiguration;
+import com.evoslabs.plugin.api.ApiUrls;
+import org.bukkit.configuration.MemoryConfiguration;
 
 /**
  * Immutable view of config.yml.
@@ -13,6 +14,7 @@ public record PluginSettings(
         String scriptsFolder,
         int pollIntervalSeconds,
         long verifyWindowMs,
+        long reloadTimeoutMs,
         boolean autoReload,
         String serverName
 ) {
@@ -20,9 +22,11 @@ public record PluginSettings(
     public static final String DEFAULT_API_URL = "https://api.evoslabs.dev";
     public static final String DEFAULT_FOLDER = "evoslabs";
 
-    public static PluginSettings load(FileConfiguration config) {
-        String apiUrl = trimTrailingSlash(config.getString("api.url", DEFAULT_API_URL));
-        if (apiUrl.isBlank() || !(apiUrl.startsWith("https://") || apiUrl.startsWith("http://"))) {
+    public static PluginSettings load(MemoryConfiguration config) {
+        String apiUrl;
+        try {
+            apiUrl = ApiUrls.requireSafe(config.getString("api.url", DEFAULT_API_URL));
+        } catch (IllegalArgumentException exception) {
             apiUrl = DEFAULT_API_URL;
         }
 
@@ -34,20 +38,18 @@ public record PluginSettings(
         long verifyWindow = config.getLong("sync.verify_window_ms", 1500L);
         verifyWindow = Math.max(0L, Math.min(10_000L, verifyWindow));
 
+        long reloadTimeout = config.getLong("sync.reload_timeout_ms", 60_000L);
+        reloadTimeout = Math.max(1_000L, Math.min(300_000L, reloadTimeout));
+
         return new PluginSettings(
                 apiUrl,
                 folder,
                 poll,
                 verifyWindow,
+                reloadTimeout,
                 config.getBoolean("sync.auto_reload", true),
                 config.getString("server_name", "")
         );
-    }
-
-    private static String trimTrailingSlash(String value) {
-        String out = value == null ? "" : value.trim();
-        while (out.endsWith("/")) out = out.substring(0, out.length() - 1);
-        return out;
     }
 
     /** A folder name, not a path: one segment, no traversal, no separators. */

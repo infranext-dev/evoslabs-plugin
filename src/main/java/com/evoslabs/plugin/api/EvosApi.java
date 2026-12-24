@@ -15,8 +15,9 @@ import java.util.List;
 /**
  * The plugin's only network surface.
  *
- * Every call is a short HTTPS request (the backend never calls the server),
- * carries the server token as a bearer token, and has a hard timeout. All
+ * Every call is a short HTTPS request, or explicit loopback HTTP for local
+ * development (the backend never calls the server), carries the server token
+ * as a bearer token, and has a hard timeout. All
  * methods are safe to call off the main thread.
  */
 public final class EvosApi implements AutoCloseable {
@@ -26,7 +27,7 @@ public final class EvosApi implements AutoCloseable {
     private final HttpClient client;
 
     public EvosApi(String baseUrl, String pluginVersion) {
-        this.baseUrl = baseUrl;
+        this.baseUrl = ApiUrls.requireSafe(baseUrl);
         this.userAgent = "EvosLabs-Plugin/" + pluginVersion;
         this.client = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(10))

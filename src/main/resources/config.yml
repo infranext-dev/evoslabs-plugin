@@ -19,6 +19,9 @@ sync:
   # Reload scripts after writing them. Turn this off only if another process
   # reloads Skript for you; the next sync will report the scripts as not loaded.
   auto_reload: true
+  # Maximum time to wait for a script reload, in milliseconds.
+  # Values are clamped to the inclusive range 1000..300000.
+  reload_timeout_ms: 60000
 
 # Optional display name for this server on the EvosLabs dashboard.
 # Empty means the Bukkit implementation name (for example "Paper").
