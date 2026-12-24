@@ -1,0 +1,29 @@
+package com.evoslabs.plugin.api;
+
+import java.io.IOException;
+import java.util.List;
+
+/** The API surface used by plugin services, with no network implementation details. */
+public interface EvosApiClient extends AutoCloseable {
+
+    ApiTypes.LinkResponse link(String code, String previousToken, ApiTypes.ServerInfo info)
+            throws ApiException, IOException, InterruptedException;
+
+    ApiTypes.PollResponse poll(String token, ApiTypes.ServerInfo info)
+            throws ApiException, IOException, InterruptedException;
+
+    ApiTypes.Snapshot snapshot(String token) throws ApiException, IOException, InterruptedException;
+
+    List<ApiTypes.FileContent> files(String token, String snapshotId, List<String> paths)
+            throws ApiException, IOException, InterruptedException;
+
+    void postResult(String token, String jobId, ApiTypes.SyncResult result)
+            throws ApiException, IOException, InterruptedException;
+
+    void requestSync(String token) throws ApiException, IOException, InterruptedException;
+
+    void unlink(String token) throws ApiException, IOException, InterruptedException;
+
+    @Override
+    void close();
+}

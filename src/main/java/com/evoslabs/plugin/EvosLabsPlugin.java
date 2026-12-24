@@ -1,6 +1,7 @@
 package com.evoslabs.plugin;
 
 import com.evoslabs.plugin.api.EvosApi;
+import com.evoslabs.plugin.api.EvosApiClient;
 import com.evoslabs.plugin.command.EvosCommand;
 import com.evoslabs.plugin.config.PluginSettings;
 import com.evoslabs.plugin.link.LinkService;
@@ -8,14 +9,19 @@ import com.evoslabs.plugin.link.ServerTokenStore;
 import com.evoslabs.plugin.sync.SyncJobRunner;
 import com.evoslabs.plugin.sync.SyncPoller;
 import com.evoslabs.plugin.sync.SyncStateStore;
+import com.evoslabs.plugin.util.BukkitPluginScheduler;
+import com.evoslabs.plugin.util.PluginScheduler;
 import org.bukkit.command.PluginCommand;
 import org.bukkit.plugin.PluginManager;
 import org.bukkit.plugin.java.JavaPlugin;
+
+import java.util.function.Supplier;
 
 /** EvosLabs Paper plugin entry point. */
 public final class EvosLabsPlugin extends JavaPlugin {
 
     private volatile PluginSettings settings;
+    private PluginScheduler scheduler;
     private ServerTokenStore tokenStore;
     private SyncStateStore stateStore;
     private EvosApi api;
@@ -28,20 +34,24 @@ public final class EvosLabsPlugin extends JavaPlugin {
         saveDefaultConfig();
         settings = PluginSettings.load(getConfig());
 
+        scheduler = new BukkitPluginScheduler(this);
         tokenStore = new ServerTokenStore(getDataFolder().toPath());
         stateStore = new SyncStateStore(getDataFolder().toPath());
-        api = new EvosApi(settings.apiUrl(), getDescription().getVersion());
+        EvosApi generationApi = new EvosApi(settings.apiUrl(), getDescription().getVersion());
+        api = generationApi;
+        Supplier<EvosApiClient> apiSupplier = () -> generationApi;
 
         jobRunner = new SyncJobRunner(
                 this,
+                scheduler,
                 () -> settings,
                 tokenStore,
                 stateStore,
-                api,
+                apiSupplier,
                 getDataFolder().toPath().resolve("backups")
         );
-        poller = new SyncPoller(this, () -> settings, tokenStore, api, jobRunner);
-        links = new LinkService(this, api, tokenStore, poller, () -> settings);
+        poller = new SyncPoller(this, scheduler, () -> settings, tokenStore, apiSupplier, jobRunner);
+        links = new LinkService(this, scheduler, apiSupplier, tokenStore, poller, () -> settings);
 
         PluginCommand command = getCommand("evos");
         if (command != null) {
@@ -78,17 +88,20 @@ public final class EvosLabsPlugin extends JavaPlugin {
 
         poller.stop();
         api.close();
-        api = new EvosApi(settings.apiUrl(), getDescription().getVersion());
+        EvosApi generationApi = new EvosApi(settings.apiUrl(), getDescription().getVersion());
+        api = generationApi;
+        Supplier<EvosApiClient> apiSupplier = () -> generationApi;
         jobRunner = new SyncJobRunner(
                 this,
+                scheduler,
                 () -> settings,
                 tokenStore,
                 stateStore,
-                api,
+                apiSupplier,
                 getDataFolder().toPath().resolve("backups")
         );
-        poller = new SyncPoller(this, () -> settings, tokenStore, api, jobRunner);
-        links = new LinkService(this, api, tokenStore, poller, () -> settings);
+        poller = new SyncPoller(this, scheduler, () -> settings, tokenStore, apiSupplier, jobRunner);
+        links = new LinkService(this, scheduler, apiSupplier, tokenStore, poller, () -> settings);
         poller.start();
     }
 

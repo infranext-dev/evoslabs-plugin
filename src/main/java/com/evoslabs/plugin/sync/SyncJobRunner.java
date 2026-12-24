@@ -3,7 +3,7 @@ package com.evoslabs.plugin.sync;
 import com.evoslabs.plugin.EvosLabsPlugin;
 import com.evoslabs.plugin.api.ApiException;
 import com.evoslabs.plugin.api.ApiTypes;
-import com.evoslabs.plugin.api.EvosApi;
+import com.evoslabs.plugin.api.EvosApiClient;
 import com.evoslabs.plugin.config.PluginSettings;
 import com.evoslabs.plugin.link.ServerFingerprint;
 import com.evoslabs.plugin.link.ServerTokenStore;
@@ -12,7 +12,7 @@ import com.evoslabs.plugin.log.ConsoleDiagnostics;
 import com.evoslabs.plugin.skript.SkriptBridge;
 import com.evoslabs.plugin.skript.SkriptBridgeFactory;
 import com.evoslabs.plugin.skript.SkriptContext;
-import org.bukkit.Bukkit;
+import com.evoslabs.plugin.util.PluginScheduler;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -38,26 +38,29 @@ import java.util.logging.Level;
  * server thread, and the result is finalized one short window later so errors
  * raised by `on load` handlers are included.
  */
-public final class SyncJobRunner {
+public final class SyncJobRunner implements JobRunner {
 
     private final EvosLabsPlugin plugin;
+    private final PluginScheduler scheduler;
     private final Supplier<PluginSettings> settings;
     private final ServerTokenStore tokenStore;
     private final SyncStateStore stateStore;
-    private final EvosApi api;
+    private final Supplier<EvosApiClient> api;
     private final Path backupRoot;
     private final FileSyncer fileSyncer = new FileSyncer();
     private final AtomicBoolean running = new AtomicBoolean();
 
     public SyncJobRunner(
             EvosLabsPlugin plugin,
+            PluginScheduler scheduler,
             Supplier<PluginSettings> settings,
             ServerTokenStore tokenStore,
             SyncStateStore stateStore,
-            EvosApi api,
+            Supplier<EvosApiClient> api,
             Path backupRoot
     ) {
         this.plugin = plugin;
+        this.scheduler = scheduler;
         this.settings = settings;
         this.tokenStore = tokenStore;
         this.stateStore = stateStore;
@@ -65,21 +68,23 @@ public final class SyncJobRunner {
         this.backupRoot = backupRoot;
     }
 
+    @Override
     public boolean isRunning() {
         return running.get();
     }
 
     /** Called on the server thread when a poll returns a job. */
-    public void run(String projectId, ApiTypes.JobRef job) {
+    @Override
+    public RunResult run(String projectId, ApiTypes.JobRef job, String token) {
         if (!running.compareAndSet(false, true)) {
             plugin.getLogger().info("A sync is already running; ignoring job " + job.id);
-            return;
+            return RunResult.BUSY;
         }
         ApiTypes.ServerInfo info = ServerFingerprint.capture(
                 settings.get().serverName(),
                 plugin.getDescription().getVersion()
         );
-        Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+        scheduler.runAsync(() -> {
             try {
                 execute(projectId, job, info);
             } catch (Throwable throwable) {
@@ -90,6 +95,12 @@ public final class SyncJobRunner {
                 finish(projectId, job, info, result, null);
             }
         });
+        return RunResult.ACCEPTED;
+    }
+
+    @Override
+    public CompletableFuture<Void> close() {
+        return CompletableFuture.completedFuture(null);
     }
 
     // ── execution ─────────────────────────────────────────────────────
@@ -134,7 +145,7 @@ public final class SyncJobRunner {
             return;
         }
 
-        ApiTypes.Snapshot snapshot = api.snapshot(token);
+        ApiTypes.Snapshot snapshot = api.get().snapshot(token);
         SyncState state = stateStore.load();
         if (state.projectId == null) state.projectId = projectId;
 
@@ -158,7 +169,7 @@ public final class SyncJobRunner {
         List<ApiTypes.FileContent> fetched = List.of();
         if (!plan.write().isEmpty()) {
             List<String> paths = plan.write().stream().map(file -> file.path).toList();
-            fetched = api.files(token, snapshot.snapshotId, paths);
+            fetched = api.get().files(token, snapshot.snapshotId, paths);
             Map<String, ApiTypes.FileContent> byPath = new LinkedHashMap<>();
             for (ApiTypes.FileContent file : fetched) byPath.put(file.path, file);
             for (ApiTypes.FileEntry expected : plan.write()) {
@@ -213,15 +224,14 @@ public final class SyncJobRunner {
             return;
         }
 
-        int ticks = (int) Math.max(0, Math.ceil(settings.get().verifyWindowMs() / 50.0));
-        Bukkit.getScheduler().runTaskLater(plugin, () -> {
+        scheduler.runOnMainLater(() -> {
             try {
                 complete(context, report, capture, files);
             } catch (Throwable throwable) {
                 plugin.getLogger().log(Level.WARNING, "Failed to finish the EvosLabs sync", throwable);
                 running.set(false);
             }
-        }, ticks);
+        }, settings.get().verifyWindowMs());
     }
 
     // ── result ────────────────────────────────────────────────────────
@@ -341,14 +351,14 @@ public final class SyncJobRunner {
             boolean unattributedError
     ) {
         String token = context != null ? context.token : tokenStore.read().orElse(null);
-        Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+        scheduler.runAsync(() -> {
             try {
                 if (context != null) {
                     updateState(context, report, errorPaths, unattributedError);
                     stateStore.save(context.state);
                 }
                 if (token != null) {
-                    api.postResult(token, job.id, result);
+                    api.get().postResult(token, job.id, result);
                 }
             } catch (ApiException exception) {
                 plugin.getLogger().warning("Could not report the sync result: " + exception.getMessage());
@@ -423,9 +433,9 @@ public final class SyncJobRunner {
     }
 
     private <T> T onMainThread(Callable<T> task) throws Exception {
-        if (Bukkit.isPrimaryThread()) return task.call();
+        if (scheduler.isMainThread()) return task.call();
         CompletableFuture<T> future = new CompletableFuture<>();
-        Bukkit.getScheduler().runTask(plugin, () -> {
+        scheduler.runOnMain(() -> {
             try {
                 future.complete(task.call());
             } catch (Throwable throwable) {

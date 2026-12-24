@@ -20,7 +20,7 @@ import java.util.List;
  * as a bearer token, and has a hard timeout. All
  * methods are safe to call off the main thread.
  */
-public final class EvosApi implements AutoCloseable {
+public final class EvosApi implements EvosApiClient {
 
     private final String baseUrl;
     private final String userAgent;

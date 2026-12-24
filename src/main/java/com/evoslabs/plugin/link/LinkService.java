@@ -3,10 +3,10 @@ package com.evoslabs.plugin.link;
 import com.evoslabs.plugin.EvosLabsPlugin;
 import com.evoslabs.plugin.api.ApiException;
 import com.evoslabs.plugin.api.ApiTypes;
-import com.evoslabs.plugin.api.EvosApi;
+import com.evoslabs.plugin.api.EvosApiClient;
 import com.evoslabs.plugin.config.PluginSettings;
 import com.evoslabs.plugin.sync.SyncPoller;
-import org.bukkit.Bukkit;
+import com.evoslabs.plugin.util.PluginScheduler;
 
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -15,19 +15,22 @@ import java.util.function.Supplier;
 public final class LinkService {
 
     private final EvosLabsPlugin plugin;
-    private final EvosApi api;
+    private final PluginScheduler scheduler;
+    private final Supplier<EvosApiClient> api;
     private final ServerTokenStore tokens;
     private final SyncPoller poller;
     private final Supplier<PluginSettings> settings;
 
     public LinkService(
             EvosLabsPlugin plugin,
-            EvosApi api,
+            PluginScheduler scheduler,
+            Supplier<EvosApiClient> api,
             ServerTokenStore tokens,
             SyncPoller poller,
             Supplier<PluginSettings> settings
     ) {
         this.plugin = plugin;
+        this.scheduler = scheduler;
         this.api = api;
         this.tokens = tokens;
         this.poller = poller;
@@ -39,7 +42,7 @@ public final class LinkService {
      * confirms the code, and it is never printed back to chat.
      */
     public void link(String code, Consumer<String> failure, Consumer<LinkResult> success) {
-        Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+        scheduler.runAsync(() -> {
             ApiTypes.ServerInfo info = ServerFingerprint.capture(
                     settings.get().serverName(),
                     plugin.getDescription().getVersion()
@@ -49,10 +52,10 @@ public final class LinkService {
                 // project's link instead of leaving it pointing at a server
                 // that now belongs to another project.
                 String previousToken = tokens.read().orElse(null);
-                ApiTypes.LinkResponse response = api.link(code, previousToken, info);
+                ApiTypes.LinkResponse response = api.get().link(code, previousToken, info);
                 tokens.write(response.token);
                 poller.resetView();
-                Bukkit.getScheduler().runTask(plugin, () -> success.accept(new LinkResult(
+                scheduler.runOnMain(() -> success.accept(new LinkResult(
                         response.project == null ? "project" : response.project.name,
                         response.warnings
                 )));
@@ -73,9 +76,9 @@ public final class LinkService {
             replyMain(reply, "This server is not linked.");
             return;
         }
-        Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+        scheduler.runAsync(() -> {
             try {
-                api.unlink(token);
+                api.get().unlink(token);
             } catch (Exception ignored) {
                 // Offline or already revoked: the local token still goes.
             }
@@ -86,7 +89,7 @@ public final class LinkService {
     }
 
     private void replyMain(Consumer<String> reply, String message) {
-        Bukkit.getScheduler().runTask(plugin, () -> reply.accept(message));
+        scheduler.runOnMain(() -> reply.accept(message));
     }
 
     public record LinkResult(String projectName, java.util.List<ApiTypes.Warning> warnings) {

@@ -3,12 +3,11 @@ package com.evoslabs.plugin.sync;
 import com.evoslabs.plugin.EvosLabsPlugin;
 import com.evoslabs.plugin.api.ApiException;
 import com.evoslabs.plugin.api.ApiTypes;
-import com.evoslabs.plugin.api.EvosApi;
+import com.evoslabs.plugin.api.EvosApiClient;
 import com.evoslabs.plugin.config.PluginSettings;
 import com.evoslabs.plugin.link.ServerFingerprint;
 import com.evoslabs.plugin.link.ServerTokenStore;
-import org.bukkit.Bukkit;
-import org.bukkit.scheduler.BukkitTask;
+import com.evoslabs.plugin.util.PluginScheduler;
 
 import java.io.IOException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -23,13 +22,14 @@ import java.util.logging.Level;
 public final class SyncPoller {
 
     private final EvosLabsPlugin plugin;
+    private final PluginScheduler scheduler;
     private final Supplier<PluginSettings> settings;
     private final ServerTokenStore tokenStore;
-    private final EvosApi api;
-    private final SyncJobRunner runner;
+    private final Supplier<EvosApiClient> api;
+    private final JobRunner runner;
 
     private final AtomicBoolean polling = new AtomicBoolean();
-    private BukkitTask task;
+    private PluginScheduler.Handle task;
 
     private volatile long lastSeenAt;
     private volatile String projectId;
@@ -40,12 +40,14 @@ public final class SyncPoller {
 
     public SyncPoller(
             EvosLabsPlugin plugin,
+            PluginScheduler scheduler,
             Supplier<PluginSettings> settings,
             ServerTokenStore tokenStore,
-            EvosApi api,
-            SyncJobRunner runner
+            Supplier<EvosApiClient> api,
+            JobRunner runner
     ) {
         this.plugin = plugin;
+        this.scheduler = scheduler;
         this.settings = settings;
         this.tokenStore = tokenStore;
         this.api = api;
@@ -54,9 +56,8 @@ public final class SyncPoller {
 
     public void start() {
         stop();
-        long period = settings.get().pollIntervalSeconds() * 20L;
-        task = Bukkit.getScheduler().runTaskTimerAsynchronously(
-                plugin, this::tick, 20L, Math.max(40L, period));
+        long periodMs = Math.max(2_000L, settings.get().pollIntervalSeconds() * 1_000L);
+        task = scheduler.runAsyncTimer(this::tick, 1_000L, periodMs);
     }
 
     public void stop() {
@@ -68,14 +69,14 @@ public final class SyncPoller {
 
     /** Ask the backend to queue a job now (/evos sync). */
     public void requestSync(Consumer<String> reply) {
-        Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+        scheduler.runAsync(() -> {
             String token = tokenStore.read().orElse(null);
             if (token == null) {
                 replyMain(reply, "This server is not linked. Use /evos link <code>.");
                 return;
             }
             try {
-                api.requestSync(token);
+                api.get().requestSync(token);
                 replyMain(reply, "Sync queued. The plugin will pick it up on the next poll.");
             } catch (ApiException exception) {
                 replyMain(reply, "Could not queue a sync: " + exception.getMessage());
@@ -87,7 +88,7 @@ public final class SyncPoller {
     }
 
     private void replyMain(Consumer<String> reply, String message) {
-        Bukkit.getScheduler().runTask(plugin, () -> reply.accept(message));
+        scheduler.runOnMain(() -> reply.accept(message));
     }
 
     private void tick() {
@@ -108,7 +109,7 @@ public final class SyncPoller {
         ApiTypes.ServerInfo fingerprint = ServerFingerprint.capture(
                 current.serverName(), plugin.getPluginMeta().getVersion());
         try {
-            ApiTypes.PollResponse response = api.poll(token, fingerprint);
+            ApiTypes.PollResponse response = api.get().poll(token, fingerprint);
             lastSeenAt = System.currentTimeMillis();
             projectId = response.projectId;
             manifest = response.manifest;
@@ -117,7 +118,7 @@ public final class SyncPoller {
             if (response.job != null) {
                 ApiTypes.JobRef job = response.job;
                 String jobProject = response.projectId;
-                Bukkit.getScheduler().runTask(plugin, () -> runner.run(jobProject, job));
+                scheduler.runOnMain(() -> runner.run(jobProject, job, token));
             }
         } catch (ApiException exception) {
             if (exception.isUnauthorized()) {
