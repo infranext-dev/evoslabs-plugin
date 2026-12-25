@@ -1,0 +1,6 @@
+# EvosLabs live fixture: deliberate parse error for managed path/line diagnostics.
+# Line 6 is intentionally invalid Skript; Skript must report the managed path and
+# the line number so the plugin can return them in the sync result.
+on load:
+    broadcast "evoslabs-broken-before-error"
+    this is not a valid skript effect !!!

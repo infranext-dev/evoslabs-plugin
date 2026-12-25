@@ -1,0 +1,49 @@
+name: Live Compatibility Matrix
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Java 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build plugin and prepare live row descriptors
+        run: ./gradlew --no-daemon build live1_21 live1_21_4 live1_21_11 live26_3
+
+      - name: Run live verification matrix
+        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/live_verify.py --all
+
+      - name: Upload redacted live summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-verification-summary
+          path: |
+            build/live/summary.json
+            build/live/*/result.json
+          if-no-files-found: warn

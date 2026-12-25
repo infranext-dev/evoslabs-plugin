@@ -3,6 +3,7 @@ package com.evoslabs.plugin.skript;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 
 /** Performs the actual Skript unload/load work, on the main thread only. */
 public interface SkriptBridge {
@@ -21,23 +22,23 @@ public interface SkriptBridge {
 
     /**
      * Managed paths Skript currently has loaded.
-     *
-     * Returns null when this Skript version cannot answer (the legacy path):
-     * the planner then trusts the stored loaded hashes instead of reloading
-     * every file.
      */
     Set<String> loadedManagedPaths(List<String> managedPaths);
 
-    ReloadReport reload(ReloadRequest request);
+    ReloadHandle reload(ReloadRequest request);
 
-    /** True when the structured ScriptLoader API is available. */
-    boolean modernApi();
+    interface ReloadHandle {
+        CompletableFuture<ReloadReport> completion();
+
+        void cancel();
+    }
 
     record ReloadRequest(
             List<String> changed,
             List<String> removed,
             List<String> allManaged,
-            boolean fullReload
+            boolean fullReload,
+            long verifyWindowMs
     ) {
     }
 

@@ -4,7 +4,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Wire shapes shared with `packages/shared/src/schemas/server.ts`.
+ * Wire-format DTOs for the EvosLabs server sync HTTP API.
  *
  * Public fields rather than records: Gson leaves absent optional fields null,
  * and the API may add fields without breaking an installed plugin.

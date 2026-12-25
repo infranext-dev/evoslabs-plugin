@@ -4,44 +4,42 @@ import com.evoslabs.plugin.api.EvosApi;
 import com.evoslabs.plugin.command.EvosCommand;
 import com.evoslabs.plugin.config.PluginSettings;
 import com.evoslabs.plugin.link.LinkService;
+import com.evoslabs.plugin.link.ServerFingerprint;
 import com.evoslabs.plugin.link.ServerTokenStore;
 import com.evoslabs.plugin.sync.SyncJobRunner;
 import com.evoslabs.plugin.sync.SyncPoller;
 import com.evoslabs.plugin.sync.SyncStateStore;
+import com.evoslabs.plugin.util.BukkitPluginScheduler;
 import org.bukkit.command.PluginCommand;
 import org.bukkit.plugin.PluginManager;
 import org.bukkit.plugin.java.JavaPlugin;
 
 /** EvosLabs Paper plugin entry point. */
 public final class EvosLabsPlugin extends JavaPlugin {
-
-    private volatile PluginSettings settings;
-    private ServerTokenStore tokenStore;
-    private SyncStateStore stateStore;
-    private EvosApi api;
-    private SyncJobRunner jobRunner;
-    private SyncPoller poller;
-    private LinkService links;
+    private PluginLifecycle lifecycle;
 
     @Override
     public void onEnable() {
         saveDefaultConfig();
-        settings = PluginSettings.load(getConfig());
-
-        tokenStore = new ServerTokenStore(getDataFolder().toPath());
-        stateStore = new SyncStateStore(getDataFolder().toPath());
-        api = new EvosApi(settings.apiUrl(), getPluginMeta().getVersion());
-
-        jobRunner = new SyncJobRunner(
-                this,
-                () -> settings,
-                tokenStore,
-                stateStore,
-                api,
-                getDataFolder().toPath().resolve("backups")
+        PluginSettings initialSettings = PluginSettings.load(getConfig());
+        lifecycle = new PluginLifecycle(
+                initialSettings,
+                () -> {
+                    reloadConfig();
+                    return PluginSettings.load(getConfig());
+                },
+                settings -> new EvosApi(settings.apiUrl(), getDescription().getVersion()),
+                new ServerTokenStore(getDataFolder().toPath()),
+                new SyncStateStore(getDataFolder().toPath()),
+                getDataFolder().toPath().resolve("backups"),
+                getDescription().getVersion(),
+                getLogger(),
+                () -> new BukkitPluginScheduler(this),
+                (scheduler, settings, tokens, states, api, backupRoot) -> new SyncJobRunner(
+                        this, scheduler, settings, tokens, states, api, backupRoot),
+                (settings, version) -> ServerFingerprint.capture(settings.serverName(), version),
+                System::currentTimeMillis
         );
-        poller = new SyncPoller(this, () -> settings, tokenStore, api, jobRunner);
-        links = new LinkService(this, api, tokenStore, poller, () -> settings);
 
         PluginCommand command = getCommand("evos");
         if (command != null) {
@@ -55,60 +53,42 @@ public final class EvosLabsPlugin extends JavaPlugin {
             getLogger().warning("Skript is not installed. Linking works, but scripts cannot be loaded until it is.");
         }
 
-        poller.start();
-        getLogger().info(tokenStore.read().isPresent()
+        lifecycle.start();
+        getLogger().info(lifecycle.tokenStore().read().isPresent()
                 ? "EvosLabs enabled; this server is linked and polling for jobs."
                 : "EvosLabs enabled; link this server with /evos link <code>.");
     }
 
     @Override
     public void onDisable() {
-        if (poller != null) poller.stop();
-        if (api != null) api.close();
+        // Close starts on main and never waits for network or a reload future.
+        // Repeated main close remains available to repair deferred Skript cleanup.
+        if (lifecycle != null) lifecycle.close();
         getLogger().info("EvosLabs disabled.");
     }
 
-    /**
-     * /evos reload. Rebuilds the API client so an api.url change takes effect,
-     * and restarts the poll timer with the new interval.
-     */
-    public void reloadPlugin() {
-        reloadConfig();
-        settings = PluginSettings.load(getConfig());
-
-        poller.stop();
-        api.close();
-        api = new EvosApi(settings.apiUrl(), getPluginMeta().getVersion());
-        jobRunner = new SyncJobRunner(
-                this,
-                () -> settings,
-                tokenStore,
-                stateStore,
-                api,
-                getDataFolder().toPath().resolve("backups")
-        );
-        poller = new SyncPoller(this, () -> settings, tokenStore, api, jobRunner);
-        links = new LinkService(this, api, tokenStore, poller, () -> settings);
-        poller.start();
+    /** Reload configuration only when no sync, poll, request, or link work is active. */
+    public boolean reloadPlugin() {
+        return lifecycle != null && lifecycle.reload();
     }
 
     public PluginSettings settings() {
-        return settings;
+        return lifecycle == null ? null : lifecycle.settings();
     }
 
     public ServerTokenStore tokenStore() {
-        return tokenStore;
+        return lifecycle == null ? null : lifecycle.tokenStore();
     }
 
     public SyncStateStore stateStore() {
-        return stateStore;
+        return lifecycle == null ? null : lifecycle.stateStore();
     }
 
     public SyncPoller poller() {
-        return poller;
+        return lifecycle == null ? null : lifecycle.poller();
     }
 
     public LinkService links() {
-        return links;
+        return lifecycle == null ? null : lifecycle.links();
     }
 }

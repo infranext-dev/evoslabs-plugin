@@ -2,8 +2,12 @@ package com.evoslabs.plugin.sync;
 
 import com.evoslabs.plugin.api.ApiTypes;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -174,23 +178,9 @@ class SyncPlannerTest {
     }
 
     @Test
-    void legacySkriptTrustsLoadedHashesBecauseItCannotListLoadedScripts() {
-        ApiTypes.Snapshot snapshot = snapshot(file("a.sk", "aaa"));
-        SyncState state = state("a.sk", "aaa", "aaa");
-
-        SyncPlanner.Plan plan = plan(snapshot, state, Map.of("a.sk", "aaa"), null, SKRIPT, false);
-
-        assertTrue(plan.reload().isEmpty());
-        assertEquals(List.of("a.sk"), plan.unchanged());
-
-        state.files.get("a.sk").loadedHash = "older";
-        SyncPlanner.Plan retry = plan(snapshot, state, Map.of("a.sk", "aaa"), null, SKRIPT, false);
-        assertEquals(Set.of("a.sk"), retry.reload());
-    }
-
-    @Test
     void aLargeChangedSetBecomesOneFullReload() {
         SyncState state = new SyncState();
+        state.skriptVersion = SKRIPT;
         java.util.List<ApiTypes.FileEntry> files = new java.util.ArrayList<>();
         for (int i = 0; i < 12; i++) {
             files.add(file("f" + i + ".sk", "hash-" + i));
@@ -207,6 +197,72 @@ class SyncPlannerTest {
         assertTrue(plan.fullReload());
         assertEquals(12, plan.reload().size());
         assertEquals(12, plan.write().size());
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "4, 4, false",
+            "5, 5, false",
+            "6, 6, true",
+            "6, 10, true"
+    })
+    void majorityChangedBoundaries(int changed, int remote, boolean expectedFullReload) {
+        SyncPlanner.Plan plan = changedCountPlan(changed, remote);
+
+        assertEquals(changed, plan.write().size());
+        assertEquals(expectedFullReload, plan.fullReload());
+        if (expectedFullReload) {
+            assertEquals(remote, plan.reload().size());
+        } else {
+            assertEquals(changed, plan.reload().size());
+            assertEquals(remote - changed, plan.unchanged().size());
+        }
+    }
+
+    @Test
+    void firstSyncWithNoRecordedSkriptVersionFullReloads() {
+        ApiTypes.Snapshot snapshot = snapshot(file("a.sk", "aaa"));
+        SyncState state = new SyncState();
+
+        SyncPlanner.Plan plan = plan(snapshot, state, Map.of(), Set.of("a.sk"), SKRIPT, false);
+
+        assertTrue(plan.fullReload());
+        assertEquals(Set.of("a.sk"), plan.reload());
+    }
+
+    @Test
+    void nullSkriptVersionOnExistingStateFullReloads() {
+        ApiTypes.Snapshot snapshot = snapshot(file("a.sk", "aaa"));
+        SyncState state = state("a.sk", "aaa", "aaa");
+        state.skriptVersion = null;
+
+        SyncPlanner.Plan plan = plan(
+                snapshot, state, Map.of("a.sk", "aaa"), Set.of("a.sk"), SKRIPT, false);
+
+        assertTrue(plan.fullReload());
+        assertEquals(Set.of("a.sk"), plan.reload());
+        assertTrue(plan.write().isEmpty());
+    }
+
+    private SyncPlanner.Plan changedCountPlan(int changed, int remote) {
+        ApiTypes.Snapshot snapshot = new ApiTypes.Snapshot();
+        snapshot.snapshotId = "snapshot";
+        snapshot.files = new ArrayList<>();
+        SyncState state = new SyncState();
+        state.skriptVersion = SKRIPT;
+        Map<String, String> disk = new LinkedHashMap<>();
+        Set<String> loaded = new LinkedHashSet<>();
+
+        for (int i = 0; i < remote; i++) {
+            String path = "f" + i + ".sk";
+            String remoteHash = "new-" + i;
+            String previousHash = i < changed ? "old-" + i : remoteHash;
+            snapshot.files.add(file(path, remoteHash));
+            state.files.put(path, fileState(previousHash, previousHash));
+            disk.put(path, previousHash);
+            loaded.add(path);
+        }
+        return plan(snapshot, state, disk, loaded, SKRIPT, false);
     }
 
     private SyncPlanner.Plan plan(

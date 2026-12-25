@@ -16,6 +16,18 @@ logs/
 plugins/
 *.log
 
+# Python harness cache
+__pycache__/
+*.pyc
+
+# Local secrets & plugin runtime state
+.env
+.env.*
+server-token
+sync-state.json
+sync-state.json.corrupt-*
+backups/
+
 # System files
 .DS_Store
 Thumbs.db

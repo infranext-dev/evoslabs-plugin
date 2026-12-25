@@ -1,0 +1,5 @@
+# EvosLabs live fixture: remote version of a locally-editable script.
+# The driver lets the plugin write this, edits the on-disk file locally, then
+# syncs again; the plugin must back up the local edit before overwriting.
+on load:
+    broadcast "evoslabs-local-edit-remote"

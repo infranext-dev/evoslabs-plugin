@@ -18,6 +18,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
       - name: Set up Java 25
         uses: actions/setup-java@v4
         with:
@@ -27,10 +33,11 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build and test
-        run: ./gradlew --no-daemon build
+      - name: Build, test, and forward-compile
+        run: ./gradlew --no-daemon clean check build
 
-      - name: Verify the packaged descriptor
-        run: |
-          unzip -p build/libs/EvosLabs-*.jar plugin.yml
-          unzip -l build/libs/EvosLabs-*.jar
+      - name: Verify packaged plugin artifact
+        run: python3 scripts/verify_artifact.py build/libs/EvosLabs-0.1.0-SNAPSHOT.jar
+
+      - name: Run Python verification gate tests
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts/test_verify_artifact.py scripts/test_live_mock_backend.py scripts/test_b5_a6.py scripts/test_b5_evidence.py

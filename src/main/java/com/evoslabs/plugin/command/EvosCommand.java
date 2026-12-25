@@ -22,6 +22,8 @@ import java.util.Locale;
 /** /evos — the admin surface in game. */
 public final class EvosCommand implements CommandExecutor, TabCompleter {
 
+    public static final String RELOAD_BUSY_MESSAGE =
+            "Cannot reload while a sync or link operation is active.";
     private static final List<String> SUBCOMMANDS =
             List.of("link", "status", "sync", "unlink", "reload", "help");
     private static final Component PREFIX = Component.text("[EvosLabs] ", NamedTextColor.GOLD);
@@ -54,8 +56,11 @@ public final class EvosCommand implements CommandExecutor, TabCompleter {
             case "sync" -> plugin.poller().requestSync(message -> send(sender, message, NamedTextColor.GRAY));
             case "unlink" -> plugin.links().unlink(message -> send(sender, message, NamedTextColor.YELLOW));
             case "reload" -> {
-                plugin.reloadPlugin();
-                send(sender, "Configuration reloaded.", NamedTextColor.GREEN);
+                if (plugin.reloadPlugin()) {
+                    send(sender, "Configuration reloaded.", NamedTextColor.GREEN);
+                } else {
+                    send(sender, RELOAD_BUSY_MESSAGE, NamedTextColor.RED);
+                }
             }
             default -> help(sender);
         }

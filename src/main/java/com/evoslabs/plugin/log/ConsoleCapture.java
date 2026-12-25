@@ -4,11 +4,12 @@ import org.bukkit.Bukkit;
 
 import java.text.MessageFormat;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 
 /**
  * Captures console warnings and errors while a reload runs.
@@ -22,22 +23,45 @@ public final class ConsoleCapture extends Handler {
 
     private static final int MAX_LINES = 400;
 
-    private final List<Line> lines = Collections.synchronizedList(new ArrayList<>());
+    private final Logger logger;
+    private final Object lifecycleLock = new Object();
+    private final Object linesLock = new Object();
+    private final List<Line> lines = new ArrayList<>();
+    private final AtomicBoolean started = new AtomicBoolean();
+    private final AtomicBoolean closed = new AtomicBoolean();
 
     public ConsoleCapture() {
+        this(Bukkit.getLogger());
+    }
+
+    public ConsoleCapture(Logger logger) {
+        this.logger = logger;
         setLevel(Level.WARNING);
     }
 
     public void start() {
-        Bukkit.getLogger().addHandler(this);
+        synchronized (lifecycleLock) {
+            if (closed.get() || started.get()) return;
+            started.set(true);
+            try {
+                logger.addHandler(this);
+            } catch (RuntimeException | Error exception) {
+                started.set(false);
+                throw exception;
+            }
+        }
     }
 
     public void stop() {
-        Bukkit.getLogger().removeHandler(this);
+        synchronized (lifecycleLock) {
+            if (!started.get()) return;
+            logger.removeHandler(this);
+            started.set(false);
+        }
     }
 
     public List<Line> lines() {
-        synchronized (lines) {
+        synchronized (linesLock) {
             return List.copyOf(lines);
         }
     }
@@ -45,7 +69,6 @@ public final class ConsoleCapture extends Handler {
     @Override
     public void publish(LogRecord record) {
         if (record == null || !isLoggable(record)) return;
-        if (lines.size() >= MAX_LINES) return;
         String message = record.getMessage();
         if (message == null) message = "";
         if (record.getParameters() != null && record.getParameters().length > 0) {
@@ -58,7 +81,11 @@ public final class ConsoleCapture extends Handler {
         if (record.getThrown() != null) {
             message = message + " " + record.getThrown();
         }
-        lines.add(new Line(record.getLevel(), message, record.getLoggerName()));
+        Line line = new Line(record.getLevel(), message, record.getLoggerName());
+        synchronized (linesLock) {
+            if (closed.get() || lines.size() >= MAX_LINES) return;
+            lines.add(line);
+        }
     }
 
     @Override
@@ -68,7 +95,16 @@ public final class ConsoleCapture extends Handler {
 
     @Override
     public void close() {
-        stop();
+        synchronized (lifecycleLock) {
+            if (closed.get()) return;
+            synchronized (linesLock) {
+                closed.set(true);
+            }
+            if (started.get()) {
+                started.set(false);
+                logger.removeHandler(this);
+            }
+        }
     }
 
     public record Line(Level level, String message, String logger) {

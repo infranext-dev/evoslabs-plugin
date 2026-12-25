@@ -1,6 +1,7 @@
 package com.evoslabs.plugin.link;
 
 import com.evoslabs.plugin.api.ApiTypes;
+import com.evoslabs.plugin.util.MinecraftVersions;
 import org.bukkit.Bukkit;
 import org.bukkit.plugin.Plugin;
 
@@ -21,8 +22,8 @@ public final class ServerFingerprint {
                 ? Bukkit.getServer().getName()
                 : configuredName.trim();
         info.fork = Bukkit.getName();
-        info.mcVersion = Bukkit.getMinecraftVersion();
-        info.skriptVersion = skript == null ? null : skript.getPluginMeta().getVersion();
+        info.mcVersion = MinecraftVersions.fromBukkit(Bukkit.getBukkitVersion());
+        info.skriptVersion = skript == null ? null : skript.getDescription().getVersion();
         info.pluginVersion = pluginVersion;
         info.addons = installedPluginNames();
         return info;
@@ -35,7 +36,7 @@ public final class ServerFingerprint {
      */
     private static List<String> installedPluginNames() {
         return Arrays.stream(Bukkit.getPluginManager().getPlugins())
-                .map(plugin -> plugin.getPluginMeta().getName())
+                .map(plugin -> plugin.getDescription().getName())
                 .filter(name -> name != null && !name.isBlank())
                 .sorted(Comparator.comparing(String::toLowerCase))
                 .limit(64)
@@ -44,6 +45,6 @@ public final class ServerFingerprint {
 
     public static String skriptVersion() {
         Plugin skript = Bukkit.getPluginManager().getPlugin("Skript");
-        return skript == null ? null : skript.getPluginMeta().getVersion();
+        return skript == null ? null : skript.getDescription().getVersion();
     }
 }

@@ -2,7 +2,7 @@
 # https://evoslabs.dev/
 
 api:
-  # Backend base URL. Change this only for staging or local development.
+  # API base URL. Change this only for staging or local testing.
   url: "https://api.evoslabs.dev"
 
 # Script synchronization
@@ -11,7 +11,7 @@ sync:
   # path is written beneath it, and the plugin never deletes or rewrites
   # anything outside it.
   folder: "evoslabs"
-  # How often the plugin asks the backend for work, in seconds.
+  # How often the plugin polls the EvosLabs API for work, in seconds.
   poll_interval_seconds: 5
   # How long to keep collecting console errors after a reload finishes, so
   # errors raised from "on load" handlers are included. Milliseconds.
@@ -19,6 +19,9 @@ sync:
   # Reload scripts after writing them. Turn this off only if another process
   # reloads Skript for you; the next sync will report the scripts as not loaded.
   auto_reload: true
+  # Maximum time to wait for a script reload, in milliseconds.
+  # Values are clamped to the inclusive range 1000..300000.
+  reload_timeout_ms: 60000
 
 # Optional display name for this server on the EvosLabs dashboard.
 # Empty means the Bukkit implementation name (for example "Paper").
