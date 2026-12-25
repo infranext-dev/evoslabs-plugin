@@ -69,11 +69,6 @@ public class FakeSkriptBridge implements SkriptBridge {
         return lastHandle;
     }
 
-    @Override
-    public boolean modernApi() {
-        return modern;
-    }
-
     public synchronized void loadedPaths(Set<String> paths) {
         loadedPaths = Set.copyOf(paths);
     }

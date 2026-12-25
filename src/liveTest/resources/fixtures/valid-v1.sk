@@ -1,0 +1,4 @@
+# EvosLabs live fixture: valid script, revision 1.
+# Served by the mock as the remote project file "valid.sk" (first sync).
+on load:
+    broadcast "evoslabs-valid-v1-loaded"

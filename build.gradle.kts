@@ -106,8 +106,8 @@ tasks {
 
     /**
      * A local Paper server with Skript installed. The plugin jar is built and
-     * copied into run/plugins automatically; pair it with MOCK_AGENT=1 on the
-     * backend to exercise linking end to end.
+     * copied into run/plugins automatically; point config.yml at a local test
+     * API server to exercise linking end to end.
      */
     runServer {
         minecraftVersion("26.3")
@@ -131,3 +131,7 @@ tasks.shadowJar {
 }
 
 tasks.build { dependsOn(tasks.shadowJar) }
+
+// Live-verification row preparation tasks (writes launch descriptors under
+// build/live/ only; never launches a server).
+apply(from = "gradle/live-verification.gradle.kts")

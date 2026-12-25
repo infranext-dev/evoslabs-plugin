@@ -675,12 +675,6 @@ public final class JobRunnerHarness {
             }
         }
 
-        @Override
-        public boolean modernApi() {
-            if (!scheduler.isMainThread()) offMainCalls.add("modernApi");
-            return super.modernApi();
-        }
-
         public List<String> offMainCalls() {
             return List.copyOf(offMainCalls);
         }

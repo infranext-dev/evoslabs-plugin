@@ -22,10 +22,6 @@ public interface SkriptBridge {
 
     /**
      * Managed paths Skript currently has loaded.
-     *
-     * Returns null when this Skript version cannot answer (the legacy path):
-     * the planner then trusts the stored loaded hashes instead of reloading
-     * every file.
      */
     Set<String> loadedManagedPaths(List<String> managedPaths);
 
@@ -36,9 +32,6 @@ public interface SkriptBridge {
 
         void cancel();
     }
-
-    /** True when the structured ScriptLoader API is available. */
-    boolean modernApi();
 
     record ReloadRequest(
             List<String> changed,

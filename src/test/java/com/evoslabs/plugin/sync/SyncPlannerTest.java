@@ -178,21 +178,6 @@ class SyncPlannerTest {
     }
 
     @Test
-    void legacySkriptTrustsLoadedHashesBecauseItCannotListLoadedScripts() {
-        ApiTypes.Snapshot snapshot = snapshot(file("a.sk", "aaa"));
-        SyncState state = state("a.sk", "aaa", "aaa");
-
-        SyncPlanner.Plan plan = plan(snapshot, state, Map.of("a.sk", "aaa"), null, SKRIPT, false);
-
-        assertTrue(plan.reload().isEmpty());
-        assertEquals(List.of("a.sk"), plan.unchanged());
-
-        state.files.get("a.sk").loadedHash = "older";
-        SyncPlanner.Plan retry = plan(snapshot, state, Map.of("a.sk", "aaa"), null, SKRIPT, false);
-        assertEquals(Set.of("a.sk"), retry.reload());
-    }
-
-    @Test
     void aLargeChangedSetBecomesOneFullReload() {
         SyncState state = new SyncState();
         state.skriptVersion = SKRIPT;

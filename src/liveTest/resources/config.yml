@@ -1,0 +1,25 @@
+# EvosLabs live-verification plugin config TEMPLATE (Task 9 / ruling B1).
+#
+# The driver copies this into the staged server's plugins/EvosLabs/config.yml and
+# injects the ephemeral loopback mock port at the __EVOS_MOCK_PORT__ placeholder.
+# No runtime port, token, or credential is committed; the mock binds 127.0.0.1:0.
+api:
+  # Loopback-only mock backend. Plain HTTP is permitted only for loopback hosts.
+  url: "http://127.0.0.1:__EVOS_MOCK_PORT__"
+
+sync:
+  # Managed folder under plugins/Skript/scripts that EvosLabs owns.
+  folder: "evoslabs"
+  # Fast heartbeat so live scenarios observe several polls per scenario.
+  # Clamped by the plugin to the inclusive range 2..300.
+  poll_interval_seconds: 2
+  # Console-error collection window after a reload finishes (ms). Clamped 0..10000.
+  verify_window_ms: 1500
+  # Reload scripts after writing them.
+  auto_reload: true
+  # One timeout budget for the whole reload. Clamped 1000..300000. Set well above
+  # the long-load target so a >15s load is governed by this budget, not a hidden
+  # shorter wait.
+  reload_timeout_ms: 120000
+
+server_name: "evoslabs-live"

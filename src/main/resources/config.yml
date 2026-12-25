@@ -2,7 +2,7 @@
 # https://evoslabs.dev/
 
 api:
-  # Backend base URL. Change this only for staging or local development.
+  # API base URL. Change this only for staging or local testing.
   url: "https://api.evoslabs.dev"
 
 # Script synchronization
@@ -11,7 +11,7 @@ sync:
   # path is written beneath it, and the plugin never deletes or rewrites
   # anything outside it.
   folder: "evoslabs"
-  # How often the plugin asks the backend for work, in seconds.
+  # How often the plugin polls the EvosLabs API for work, in seconds.
   poll_interval_seconds: 5
   # How long to keep collecting console errors after a reload finishes, so
   # errors raised from "on load" handlers are included. Milliseconds.

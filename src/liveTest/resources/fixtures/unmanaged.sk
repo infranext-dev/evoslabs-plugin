@@ -1,0 +1,4 @@
+# EvosLabs live fixture: placed OUTSIDE the managed folder (plugins/Skript/scripts/
+# directly, not under evoslabs/). A managed sync must never reload or delete it.
+on load:
+    broadcast "evoslabs-unmanaged-loaded"

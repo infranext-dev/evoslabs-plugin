@@ -36,8 +36,7 @@ public final class SyncPlanner {
     }
 
     /**
-     * @param loadedPaths paths Skript currently has loaded, or null when the
-     *                    Skript version cannot answer (legacy command path).
+     * @param loadedPaths paths Skript currently has loaded.
      */
     public static Plan plan(
             ApiTypes.Snapshot snapshot,
@@ -141,9 +140,6 @@ public final class SyncPlanner {
             Set<String> loadedPaths,
             String remoteHash
     ) {
-        if (loadedPaths != null) return loadedPaths.contains(path);
-        // Legacy Skript cannot tell us what is loaded; trust the fact that a
-        // successful load recorded the hash.
-        return prior != null && remoteHash != null && remoteHash.equals(prior.loadedHash);
+        return loadedPaths != null && loadedPaths.contains(path);
     }
 }

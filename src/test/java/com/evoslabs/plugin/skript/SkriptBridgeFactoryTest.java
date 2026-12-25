@@ -189,7 +189,6 @@ class SkriptBridgeFactoryTest {
                 context, temp, new FakeScheduler());
 
         assertTrue(result.isPresent());
-        assertTrue(result.orElseThrow().modernApi());
         assertEquals("ModernSkriptBridge", result.orElseThrow().getClass().getSimpleName());
     }
 
@@ -342,11 +341,6 @@ class SkriptBridgeFactoryTest {
             @Override
             public ReloadHandle reload(ReloadRequest request) {
                 return null;
-            }
-
-            @Override
-            public boolean modernApi() {
-                return modern;
             }
         };
     }

@@ -294,10 +294,6 @@ public final class SyncJobRunner implements JobRunner {
                 context.bridge = session.bridge();
                 context.managedRoot = session.managedRoot();
                 context.bridgeFailure = session.failureMessage();
-                if (session.bridge() != null && session.failureMessage() == null) {
-                    // Cache this main-thread property for async state updates.
-                    context.modern = session.bridge().modernApi();
-                }
             } catch (Throwable throwable) {
                 failPreparationLocked(context, throwable);
                 return;
@@ -610,22 +606,10 @@ public final class SyncJobRunner implements JobRunner {
     private void scheduleCompletionForContext(JobContext context, Runnable completionTask) {
         ExecutionClaim execution = new ExecutionClaim(completionTask);
         try {
-            PluginScheduler.Handle handle;
-            if (context.modern && !closed.get()) {
-                handle = scheduler.runOnMain(execution);
-            } else if (!context.modern && !closed.get()) {
-                // Temporary legacy verification branch; Task 10 removes it.
-                handle = scheduler.runOnMainLater(execution, settings.get().verifyWindowMs());
-            } else {
-                // Close may expedite already-terminated work, but never runs
-                // this main-only task on the calling worker.
-                handle = scheduler.runOnMain(execution);
-            }
-            // Modern/immediate completion is a convergence path and must not
-            // be cancelled by close. Only the temporary legacy verification
-            // delay is cancellable; close can drain its already-fired task.
-            boolean cancelOnClose = !context.modern && !closed.get();
-            track(context, handle, cancelOnClose);
+            // Immediate convergence on the main thread; close never cancels it
+            // and never runs this main-only task on the calling worker.
+            PluginScheduler.Handle handle = scheduler.runOnMain(execution);
+            track(context, handle, false);
         } catch (RuntimeException rejection) {
             if (scheduler.isMainThread()) {
                 execution.run();
@@ -1212,8 +1196,7 @@ public final class SyncJobRunner implements JobRunner {
             file.writtenHash = remote.sha256;
             file.revision = remote.revision;
             boolean clean = !errorPaths.contains(remote.path) && !unattributedError;
-            boolean loaded = report != null
-                    && (report.loadedAfter().contains(remote.path) || !context.modern);
+            boolean loaded = report != null && report.loadedAfter().contains(remote.path);
             if (report != null && clean && loaded) {
                 file.loadedHash = remote.sha256;
                 file.status = "loaded";
@@ -1277,7 +1260,7 @@ public final class SyncJobRunner implements JobRunner {
             List<String> terminalFailureMessages,
             boolean timedOut
     ) {
-        // Bound the payload; the backend document has a 1 MB cap. Every direct
+        // Bound the payload to fit API payload limits. Every direct
         // completion/deferred failure and timeout reserves a slot so truncation
         // cannot erase a terminal reason. ErrorSummary was captured in full.
         if (result.errors.size() > 200) {
@@ -1624,7 +1607,6 @@ public final class SyncJobRunner implements JobRunner {
         volatile Throwable deferredFailure;
         volatile boolean closeRequested;
         volatile boolean startCallFinished;
-        volatile boolean modern = true;
 
         volatile SkriptBridge bridge;
         volatile Path managedRoot;

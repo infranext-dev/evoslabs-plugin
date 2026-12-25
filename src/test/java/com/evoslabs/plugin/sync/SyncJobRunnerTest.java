@@ -137,15 +137,6 @@ class SyncJobRunnerTest {
                 "asynchronous HTTP failure did not converge exactly once");
         assertFalse(asyncFailure.postedResults().get(0).ok);
         asyncFailure.assertNoTaskFailures();
-
-        JobRunnerHarness late = new JobRunnerHarness(temp.resolve("late"), 60_000L, 5_000L, false);
-        late.startJob();
-        assertEquals(0, late.postedResults().size(), "legacy verification ran without its delay");
-        late.advanceTime(5_000L);
-        late.runDueTasksConcurrently();
-        late.runDueTasksConcurrently();
-        assertEquals(1, late.postedResults().size(), "late verification duplicated the result");
-        late.assertNoTaskFailures();
     }
 
     @Test
@@ -666,19 +657,6 @@ class SyncJobRunnerTest {
     }
 
     @Test
-    void legacyVerificationWindowIsPreserved() throws Exception {
-        JobRunnerHarness h = new JobRunnerHarness(temp, 60_000L, 5_000L, false);
-        h.startJob();
-        h.advanceTime(4_999L);
-        h.runDueTasksConcurrently();
-        assertEquals(0, h.postedResults().size());
-        h.advanceTime(1L);
-        h.runDueTasksConcurrently();
-        assertEquals(1, h.postedResults().size());
-        h.assertNoTaskFailures();
-    }
-
-    @Test
     void httpFailureDoesNotAdvancePlannedState() throws Exception {
         JobRunnerHarness h = new JobRunnerHarness(temp);
         SyncState initial = new SyncState();
@@ -1153,6 +1131,8 @@ class SyncJobRunnerTest {
                 "rejection fallback suppressed the queued main-shutdown cancellation");
         assertEquals(List.of(true, true), afterRepeatedClose,
                 "repeated close did not retry main-shutdown cancellation");
+        assertEquals(1, h.rejections(),
+                "queue-then-throw close must record exactly one rejected submission");
         assertEquals(1, h.postedResults().size());
         assertFalse(h.runner().isRunning());
         h.assertNoTaskFailures();
@@ -1222,23 +1202,6 @@ class SyncJobRunnerTest {
                 "first scheduler-failure request was not preserved");
         assertEquals(1, h.rejections());
         assertTrue(h.bridge().loadedMainFlags().isEmpty());
-        assertFalse(h.runner().isRunning());
-        h.assertNoTaskFailures();
-    }
-
-    @Test
-    void queueThenThrowLegacyDelayedCompletionPostsOnce() throws Exception {
-        JobRunnerHarness h = new JobRunnerHarness(temp, 60_000L, 5_000L, false);
-        h.submitThenThrowMainLater(true);
-        h.startJob();
-        h.submitThenThrowMainLater(false);
-        h.advanceTime(5_000L);
-        h.runDueTasksConcurrently();
-        h.runDueTasksConcurrently();
-
-        assertEquals(1, h.postedResults().size());
-        assertTrue(h.postedResults().get(0).ok);
-        assertEquals(1, h.rejections());
         assertFalse(h.runner().isRunning());
         h.assertNoTaskFailures();
     }

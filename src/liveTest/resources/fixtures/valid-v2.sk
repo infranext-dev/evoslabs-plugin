@@ -1,0 +1,5 @@
+# EvosLabs live fixture: valid script, revision 2 (changed content).
+# Served by the mock as the remote project file "valid.sk" (update sync).
+on load:
+    broadcast "evoslabs-valid-v2-loaded"
+    set {_evoslabsVersion} to 2

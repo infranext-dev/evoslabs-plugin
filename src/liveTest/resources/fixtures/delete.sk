@@ -1,0 +1,4 @@
+# EvosLabs live fixture: present in the project initially, then removed.
+# The plugin must delete the file and unload it without reloading unmanaged scripts.
+on load:
+    broadcast "evoslabs-delete-loaded"
