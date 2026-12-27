@@ -1,141 +1,96 @@
-# EvosLabs Paper Plugin
+# EvosLabs Companion Plugin
 
-The official Paper server plugin for **EvosLabs** ([evoslabs.dev](https://evoslabs.dev/)).
-It links one Minecraft server to one EvosLabs project, writes the project's Skript
-files into a dedicated folder, and reports real reload diagnostics back to the
-workspace and the agent.
+The official Paper server companion plugin for **EvosLabs** ([evoslabs.dev](https://evoslabs.dev/)).
 
-- **Author:** EvosLabs
+It connects one Minecraft server to one EvosLabs workspace, syncs generated Skript files into a dedicated managed folder, and sends reload diagnostics back to your workspace — with no SFTP, FTP, RCON, or open inbound ports.
+
+- **Author:** EvosLabs (Infranext)
 - **Website:** <https://evoslabs.dev/>
-- **Source:** <https://github.com/infranext-dev/evoslabs-plugin>
-- **License:** [MIT](LICENSE)
+- **Official Releases:** <https://github.com/infranext-dev/evoslabs-plugin/releases/tag/v0.2.0>
+- **License:** [Source-Available — All Rights Reserved (Read-Only)](LICENSE)
 
-## Verified Compatibility
+> **Why is this repository public?**
+> So you can read the code and verify exactly what runs on your server before installing it. This repository is **not open source** — you may read the source and run official, unmodified release JARs with EvosLabs, but you may not copy, modify, redistribute, or reuse the code. See [LICENSE](LICENSE).
 
-One jar (`api-version: "1.21"`, Java 21 bytecode) runs across all rows below.
-Every row listed here passed the automated live verification matrix on the
-released plugin build:
+## Compatibility
 
-| Paper | Java (Runtime) | Skript | Mode Tested | Result |
+One release JAR (`api-version: "1.21"`, Java 21 bytecode) is tested across all rows below:
+
+| Paper | Java Runtime | Skript | Tested Mode | Result |
 | --- | --- | --- | --- | --- |
 | 1.21 (build 130) | 21 | 2.9.0 | Async (`1`) & Sync (`0`) | Pass |
-| 1.21.4 (build 232) | 21 | 2.10.0 | Async (`script loader thread size: 1`) | Pass |
-| 1.21.11 (build 133) | 21 | 2.17.2 | Async (`script loader thread size: 1`) | Pass |
-| 26.3 (build 278) | 25 | 2.17.2 | Async (`script loader thread size: 1`) | Pass |
+| 1.21.4 (build 232) | 21 | 2.10.0 | Async (`1`) | Pass |
+| 1.21.11 (build 133) | 21 | 2.17.2 | Async (`1`) | Pass |
+| 26.3 (build 278) | 25 | 2.17.2 | Async (`1`) | Pass |
 
-Paper and Skript are `compileOnly` dependencies and are never bundled into the
-jar. Gson `2.14.0` is relocated inside the jar so runtime behavior does not
-depend on the server's bundled version.
-
-- **Not supported:** Folia (the plugin assumes a single main server thread).
-- **Not claimed:** Spigot, Bukkit, Purpur, or intermediate Paper/Skript versions
-  not listed in the table above.
-- **Synchronous Skript loading:** when `script loader thread size: 0` is set in
-  Skript's `config.sk`, Skript itself executes script parsing synchronously on
-  the server thread.
+- Paper and Skript are **not** bundled in the JAR.
+- Gson `2.14.0` (Apache-2.0) is bundled and relocated to avoid version conflicts.
+- **Not supported:** Folia (single main server thread assumed).
+- **Not claimed:** Spigot, Bukkit, Purpur, or unlisted Paper/Skript combinations.
 
 ## Install
 
-1. Download `EvosLabs-<version>.jar` and `EvosLabs-<version>.jar.sha256` from
-   [Releases](https://github.com/infranext-dev/evoslabs-plugin/releases).
-2. Verify the download checksum:
+1. Download `EvosLabs-<version>.jar` and `EvosLabs-<version>.jar.sha256` from the [official releases page](https://github.com/infranext-dev/evoslabs-plugin/releases).
+2. Verify the checksum before installing:
 
    ```bash
    sha256sum -c EvosLabs-<version>.jar.sha256
    ```
 
-3. Put `EvosLabs-<version>.jar` in the server's `plugins/` folder.
-4. Install Skript if it is not already installed.
-5. Restart the server.
+3. Place `EvosLabs-<version>.jar` into your server's `plugins/` folder.
+4. Make sure **Skript** is installed.
+5. Restart your server (avoid `/reload`).
 
-On first start the plugin creates `plugins/EvosLabs/config.yml`. The default
-`api.url` is `https://api.evoslabs.dev`. Plain HTTP is refused for non-loopback
-addresses; bearer tokens are never sent over unencrypted remote HTTP.
+On first launch, the plugin generates `plugins/EvosLabs/config.yml` pointing to `https://api.evoslabs.dev`. Non-loopback plain HTTP URLs are refused — bearer tokens are never sent unencrypted over the network.
 
-## Link a project
+## Link Your Server
 
-1. Open the project in EvosLabs and find **Server** in the Overview panel.
-2. Click **Link with server**. A single-use pairing code appears (valid briefly).
-3. Run the command in the server console or as an operator:
+1. Open your project in EvosLabs and find **Server** in the **Overview** panel.
+2. Click **Link with server** to generate a short-lived, single-use pairing code.
+3. Run the pairing command in your server console or as an operator:
 
    ```
    /evos link ABC1-DEF2
    ```
 
-4. The plugin sends the server's implementation name (fork), Minecraft version,
-   Skript version, and installed plugin names so EvosLabs can flag missing
-   Skript, version drift, fork drift, or missing addons.
+4. The plugin reports your server fork label, Minecraft version, Skript version, plugin version, and installed plugin names so EvosLabs can detect missing Skript, version drift, or missing addons.
 
-Each project pairs with at most one server. Linking again replaces the previous
-link and revokes its token. The token is stored locally in
-`plugins/EvosLabs/server-token` with owner-only permissions where supported by
-the OS and is never printed to chat or logs. The EvosLabs API stores only its
-SHA-256 hash.
+One project links to at most one server. Re-linking replaces the previous link and revokes its token. The plaintext token stays locally in `plugins/EvosLabs/server-token` (owner-only permissions where supported) and is never printed to chat or logs; the EvosLabs API stores only its SHA-256 hash.
 
 ## Commands
 
-| Command | Description |
+| Command | Purpose |
 | --- | --- |
-| `/evos link <code>` | Pair this server with the project that generated the code |
-| `/evos status` | Show the link, live versions, and manifest drift |
-| `/evos sync` | Queue a sync now instead of waiting for a dashboard action |
-| `/evos unlink` | Revoke the link; scripts already on disk are left in place |
-| `/evos reload` | Reload `config.yml` and restart the poll timer (rejected while a sync or link operation is active) |
+| `/evos link <code>` | Pair this server with the EvosLabs project for that code |
+| `/evos status` | Show link state, live server versions, and manifest drift |
+| `/evos sync` | Queue a sync immediately |
+| `/evos unlink` | Unlink this server (existing scripts on disk stay untouched) |
+| `/evos reload` | Reload `config.yml` and restart the poll timer (blocked during an active sync/link) |
 
-Permission: `evoslabs.admin` (default: `op`). Alias: `/evoslabs`.
+- **Permission:** `evoslabs.admin` (default: `op`)
+- **Alias:** `/evoslabs`
 
-## How sync works
+## How Sync Works
 
-The EvosLabs project is authoritative for script content. Sync never relies on
-local file timestamps.
+Your EvosLabs workspace is the source of truth for script content. Sync compares SHA-256 hashes (never local file timestamps):
 
-1. The plugin fetches a snapshot containing each project path, SHA-256 content
-   hash, and revision.
-2. For each path it compares:
-   - `remote` — current project content;
-   - `disk` — what is inside `plugins/Skript/scripts/evoslabs`;
-   - `state` — the last `writtenHash` and `loadedHash` recorded in
-     `plugins/EvosLabs/sync-state.json`.
-3. Only changed paths are written, and only new, changed, missing-from-memory,
-   or previously failed scripts are reloaded.
-4. Files deleted from the project are removed from the managed folder and
-   unloaded via Skript's `ScriptLoader` (never `/sk reload all`).
-5. A failed script keeps its previous `loadedHash`, so the next sync retries it
-   without needlessly reloading clean scripts.
-6. Local edits to a managed file are backed up to
-   `plugins/EvosLabs/backups/<timestamp>/` before overwrite or deletion.
-7. Files outside `plugins/Skript/scripts/evoslabs` are never read, rewritten, or
-   deleted.
-8. Diagnostics (file, line, severity, message) are returned to EvosLabs.
+1. Fetches a snapshot of project script paths, content hashes, and revisions.
+2. Compares `remote` content, local `disk` content inside `plugins/Skript/scripts/evoslabs`, and last recorded `writtenHash` / `loadedHash` in `plugins/EvosLabs/sync-state.json`.
+3. Writes only changed files and reloads only new, modified, missing-from-memory, or previously failed scripts.
+4. Removes deleted project scripts from the managed folder and unloads them via Skript's `ScriptLoader` (never `/sk reload all`).
+5. Backs up local edits inside the managed folder to `plugins/EvosLabs/backups/<timestamp>/` before overwriting or deleting.
+6. Never reads, modifies, or deletes files outside `plugins/Skript/scripts/<folder>`.
+7. Returns bounded reload diagnostics (file path, line, severity, message) back to EvosLabs.
 
-### Full-reload rule
+A full reload of all managed scripts happens when explicitly requested, when the installed Skript version changes, or when more than 5 scripts and more than half of all managed scripts change in one sync.
 
-A full reload of all managed scripts occurs when a full reload is explicitly
-requested, when the installed Skript version changes, or when the majority
-predicate matches:
+## Data Sent & Not Sent
 
-```java
-boolean majorityChanged = reload.size() > 5 && reload.size() * 2 > remote.size();
-```
+- **Sent on link/status/poll:** server fork label, Minecraft version, Skript version (if installed), plugin version, and installed plugin names (for addon compatibility checks).
+- **Sent on sync:** per-script status (`loaded`, `unchanged`, `backed_up`, `removed`, `failed`), bounded reload diagnostics (file, line, severity, message), and timing metadata.
+- **Never sent:** full server logs, player data, world files, or any files outside `plugins/Skript/scripts/<folder>`.
 
-Absent an explicit full-reload request or Skript version change:
-
-| Changed / total managed | Full reload? |
-| --- | --- |
-| 4 / 4 | No |
-| 5 / 5 | No |
-| 6 / 6 | Yes |
-| 6 / 10 | Yes |
-
-## Data sent to EvosLabs
-
-- **Link/status/poll:** server fork label, Minecraft version, Skript version (if
-  present), plugin version, and installed plugin names (for addon checks).
-- **Sync results:** per-script status (`loaded`, `unchanged`, `backed_up`,
-  `removed`, `failed`), bounded reload diagnostics (file, line, severity,
-  message), and timing metadata.
-- **Not sent:** full server logs, player data, world files, or files outside
-  `plugins/Skript/scripts/<folder>`.
+See the [EvosLabs Privacy Policy](https://evoslabs.dev/privacy) and [Terms of Service](https://evoslabs.dev/terms) for full details.
 
 ## Configuration
 
@@ -150,59 +105,30 @@ sync:
   auto_reload: true
   reload_timeout_ms: 60000    # clamped to 1000..300000
 
-server_name: ""               # dashboard label; empty uses the server implementation name
+server_name: ""               # optional label; empty uses server implementation name
 ```
 
-The folder must be a single path segment; traversal values fall back to
-`evoslabs`.
+`sync.folder` must be a single path segment; invalid traversal values fall back to `evoslabs`.
 
-## Build and test
+## Security & Design Guarantees
 
-Building compiles main sources against Paper `1.21-R0.1-SNAPSHOT` and Skript
-`2.9.0` with Java 21 bytecode (`--release 21`), forward-compiles against pinned
-Paper `26.3.build.278-stable` and Skript `2.17.2`, and runs unit tests on both
-Java 21 and Java 25 toolchains.
+- **Outbound-only polling:** HTTPS polling every 5 seconds — no inbound ports, SFTP, FTP, or RCON required.
+- **Single-flight sync:** only one sync job runs at a time per server while heartbeats continue.
+- **Main-thread safety:** Skript API calls execute on the main server thread; HTTP, hashing, and disk I/O run asynchronously.
+- **Bounded logging:** console capture is bounded so noisy scripts cannot exhaust memory.
 
-```bash
-./gradlew --no-daemon clean check build
-python3 scripts/verify_artifact.py build/libs/EvosLabs-0.1.0-SNAPSHOT.jar
-```
+Report suspected security vulnerabilities privately — see [SECURITY.md](SECURITY.md).
 
-To run with a custom release version:
+## Technical Reference & Verification
 
-```bash
-./gradlew --no-daemon build -Pversion=1.2.3
-```
+- **Architecture notes (read-only):** [docs/paper-dev-notes.md](docs/paper-dev-notes.md)
+- **Live compatibility verification report:** [docs/verification/live-smoke.md](docs/verification/live-smoke.md)
+- **Release readiness record (`v0.2.0`):** [docs/verification/public-release-report.md](docs/verification/public-release-report.md)
 
-### Live verification harness
+## License
 
-The plugin includes a self-contained loopback live-verification harness (run
-manually via `.github/workflows/live.yml` or locally):
+Copyright (c) 2026 EvosLabs (Infranext). **All rights reserved.**
 
-```bash
-./gradlew --no-daemon build live1_21 live1_21_4 live1_21_11 live26_3
-PYTHONDONTWRITEBYTECODE=1 python3 scripts/live_verify.py --all
-```
+This repository is source-available for **viewing and security auditing only**. You may download and run official, unmodified release JARs solely to connect your Minecraft server(s) to EvosLabs. Copying, modifying, distributing, sublicensing, selling, creating derivative works, or reusing the code for other or competing services is prohibited without prior written permission. See [LICENSE](LICENSE) for full terms.
 
-## Releases
-
-Releases are tag-driven (`vMAJOR.MINOR.PATCH`). Pushing a `v*` tag triggers
-`.github/workflows/release.yml`, which builds the shadow jar with the tag
-version, verifies the artifact contract, writes a `.sha256` checksum, and
-attaches both files to the GitHub Release.
-
-## Security
-
-See [SECURITY.md](SECURITY.md) for private vulnerability reporting and safe log
-redaction guidance.
-
-## Design notes
-
-- **Outbound-only:** the plugin polls over HTTPS every 5 seconds with no inbound
-  port, SFTP, FTP, or RCON.
-- **No overlapping jobs:** the API enforces one active job per server and the
-  plugin guards execution locally while continuing routine heartbeat polls.
-- **Threading:** Skript calls run on the server main thread; HTTP, hashing, and
-  file writes run asynchronously.
-- **Bounded capture:** console capture uses a bounded handler so a noisy script
-  cannot exhaust memory.
+For licensing inquiries, contact `support@evoslabs.dev`.

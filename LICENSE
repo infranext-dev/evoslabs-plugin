@@ -1,21 +1,68 @@
-MIT License
+EvosLabs Source-Available License (All Rights Reserved — Read-Only)
 
-Copyright (c) 2026 EvosLabs (Infranext)
+Copyright (c) 2026 EvosLabs (Infranext). All rights reserved.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+This repository is made publicly visible for transparency and security
+review only. It is NOT open source.
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. Permitted Uses
+
+Subject to your compliance with this license, EvosLabs (Infranext) grants you
+a limited, non-exclusive, non-transferable, revocable permission to:
+
+  a. View and read the source code and documentation in this repository
+     solely to inspect, understand, and audit how the software works; and
+  b. Download official, unmodified release binaries (JAR files) published by
+     EvosLabs at https://github.com/infranext-dev/evoslabs-plugin/releases
+     and run them solely to connect your Minecraft server(s) to the official
+     EvosLabs service (https://evoslabs.dev).
+
+2. Restrictions
+
+Except as expressly permitted in Section 1 or by mandatory applicable law,
+you may NOT, without prior written permission from EvosLabs (Infranext):
+
+  a. Copy, reproduce, republish, mirror, upload, or store copies of the
+     source code or documentation for any purpose other than temporary
+     viewing as provided by GitHub;
+  b. Modify, adapt, translate, merge, port, or create derivative works of
+     the software, source code, or documentation;
+  c. Distribute, redistribute, sublicense, sell, rent, lease, lend, or
+     otherwise transfer the source code, compiled binaries, or any modified
+     or repackaged version of them to any third party;
+  d. Compile and distribute your own builds of this software;
+  e. Use the source code, design, or binaries to build, train, evaluate,
+     operate, or offer any standalone or competing product or service; or
+  f. Remove, alter, or obscure any copyright, trademark, attribution, or
+     license notices.
+
+3. No Other Rights; Termination
+
+All rights not expressly granted by this license are reserved by EvosLabs
+(Infranext). No license is granted under any trademark, logo, or brand name
+of EvosLabs or Infranext. Your permissions under this license terminate
+automatically if you violate any term of this license.
+
+4. Third-Party Components
+
+Official release JARs bundle and relocate Google Gson (2.14.0), which
+remains governed by the Apache License, Version 2.0. Paper and Skript are
+not bundled in the release JAR.
+
+5. Disclaimer of Warranty
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT.
+
+6. Limitation of Liability
+
+IN NO EVENT SHALL EVOSLABS, INFRANEXT, OR THEIR AUTHORS OR CONTRIBUTORS BE
+LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+CONTRACT, TORT, OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+7. Licensing Inquiries
+
+For written permission or commercial licensing inquiries, contact:
+support@evoslabs.dev

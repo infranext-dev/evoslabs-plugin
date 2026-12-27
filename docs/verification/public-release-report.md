@@ -1,6 +1,7 @@
 # Public Release Readiness Report
 
 - **Date:** 2026-12-25
+- **License update:** 2026-12-27 — replaced the original MIT license with the EvosLabs Source-Available License (All Rights Reserved — Read-Only). See [LICENSE](../../LICENSE).
 - **Branch:** `prep/public-and-1.21-support`
 - **Artifact:** `build/libs/EvosLabs-0.1.0-SNAPSHOT.jar`
 - **Artifact SHA-256:** `c1d0ac23567cf17fea4bb590ab1d14f5c1b5202e4e7810ceeff2bbabf194e826`

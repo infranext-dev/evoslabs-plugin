@@ -1,6 +1,6 @@
-# Paper plugin development notes
+# Paper plugin technical notes
 
-Technical notes for developing and maintaining the EvosLabs Paper plugin.
+Read-only technical reference documenting how the EvosLabs Paper companion plugin is built and operated. Source code and documentation are provided for transparency and inspection only — see [LICENSE](../LICENSE) (All Rights Reserved — Read-Only).
 
 ## Compilation and runtime target
 

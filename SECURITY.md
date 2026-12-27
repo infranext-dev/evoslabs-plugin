@@ -1,12 +1,14 @@
 # Security Policy
 
+Independent security review of this source-available repository is welcome under the terms of [LICENSE](LICENSE) (read-only inspection). Please report vulnerabilities privately rather than publishing exploit code or redistributing source excerpts.
+
 ## Reporting a Vulnerability
 
-Please report security issues privately through **GitHub Private Vulnerability Reporting** on this repository:
+Report security issues privately using **GitHub Private Vulnerability Reporting**:
 
 - Open the **Security** tab → **Advisories** → **Report a vulnerability**.
 
-Do **not** open a public issue, pull request, or discussion post for a suspected vulnerability.
+You can also contact `support@evoslabs.dev` for private coordination. Do **not** open a public issue, pull request, or discussion post for a suspected vulnerability.
 
 ## What Never to Post Publicly
 
@@ -16,11 +18,11 @@ Do **not** open a public issue, pull request, or discussion post for a suspected
 
 ## Token Handling
 
-- The plugin communicates over outbound HTTPS only (plain HTTP is restricted to explicit loopback addresses for local testing).
+- Outbound HTTPS only (plain HTTP is rejected for all non-loopback hosts).
 - Pairing codes are single-use and short-lived.
 - The server token is stored locally in `plugins/EvosLabs/server-token` with owner-only file permissions where supported by the operating system.
 - The EvosLabs API stores only a SHA-256 hash of the token for lookup.
-- Never run the plugin against untrusted third-party API URLs.
+- Never point the plugin at untrusted third-party API URLs.
 
 ## Redacting Logs Before Sharing
 
