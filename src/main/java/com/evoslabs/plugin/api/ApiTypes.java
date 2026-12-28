@@ -155,6 +155,12 @@ public final class ApiTypes {
         public String mcVersion;
         public String skriptVersion;
         public String pluginVersion;
+        /**
+         * Command names the server command map reported after the reload.
+         * Registration proof only, not execution proof. Null omits the field
+         * (no reload happened or the command map was unavailable).
+         */
+        public List<String> registeredCommands;
     }
 
     public static final class ErrorBody {

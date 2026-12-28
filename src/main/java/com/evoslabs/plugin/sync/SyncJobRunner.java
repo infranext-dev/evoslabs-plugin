@@ -57,6 +57,7 @@ public final class SyncJobRunner implements JobRunner {
     private final BridgeProvider bridgeProvider;
     private final Supplier<ApiTypes.ServerInfo> fingerprint;
     private final Supplier<ConsoleCapture> captureFactory;
+    private final Supplier<List<String>> registeredCommands;
     private final Logger logger;
 
     private final AtomicBoolean running = new AtomicBoolean();
@@ -78,7 +79,8 @@ public final class SyncJobRunner implements JobRunner {
             Path backupRoot
     ) {
         this(plugin, scheduler, settings, tokenStore, stateStore, api, backupRoot,
-                Clock.systemUTC(), null, null, null, plugin.getLogger());
+                Clock.systemUTC(), null, null, null, plugin.getLogger(),
+                RegisteredCommands::capture);
     }
 
     /**
@@ -102,6 +104,27 @@ public final class SyncJobRunner implements JobRunner {
             Supplier<ConsoleCapture> captureFactory,
             Logger logger
     ) {
+        this(plugin, scheduler, settings, tokenStore, stateStore, api, backupRoot,
+                clock, bridgeProvider, fingerprint, captureFactory, logger,
+                RegisteredCommands::capture);
+    }
+
+    /** Full injection seam, including the main-thread command registration probe. */
+    public SyncJobRunner(
+            EvosLabsPlugin plugin,
+            PluginScheduler scheduler,
+            Supplier<PluginSettings> settings,
+            ServerTokenStore tokenStore,
+            SyncStateStore stateStore,
+            Supplier<EvosApiClient> api,
+            Path backupRoot,
+            Clock clock,
+            BridgeProvider bridgeProvider,
+            Supplier<ApiTypes.ServerInfo> fingerprint,
+            Supplier<ConsoleCapture> captureFactory,
+            Logger logger,
+            Supplier<List<String>> registeredCommands
+    ) {
         this.plugin = plugin;
         this.scheduler = scheduler;
         this.settings = settings;
@@ -113,6 +136,8 @@ public final class SyncJobRunner implements JobRunner {
         this.fingerprint = fingerprint != null ? fingerprint : () -> ServerFingerprint.capture(
                 settings.get().serverName(), plugin.getDescription().getVersion());
         this.captureFactory = captureFactory != null ? captureFactory : ConsoleCapture::new;
+        this.registeredCommands = registeredCommands != null
+                ? registeredCommands : RegisteredCommands::capture;
         this.logger = logger != null ? logger : plugin.getLogger();
     }
 
@@ -649,6 +674,7 @@ public final class SyncJobRunner implements JobRunner {
 
         try {
             List<SkriptBridge.Diagnostic> diagnostics = diagnosticsOnMain(context);
+            context.registeredCommands = captureRegisteredCommands();
             Throwable failure = context.deferredFailure != null
                     ? context.deferredFailure
                     : context.completionFailure;
@@ -668,6 +694,18 @@ public final class SyncJobRunner implements JobRunner {
             closeCapture(context);
             finishOnce(context, failureResult(context,
                     "Skript reload failed: " + describe(failure)), context.completionReport);
+        }
+    }
+
+    /** Main-thread only; a probe failure omits the field instead of failing the job. */
+    private List<String> captureRegisteredCommands() {
+        if (!scheduler.isMainThread()) return null;
+        try {
+            List<String> commands = registeredCommands.get();
+            return commands == null ? null : List.copyOf(commands);
+        } catch (Throwable failure) {
+            logger.log(Level.FINE, "Could not list registered commands", failure);
+            return null;
         }
     }
 
@@ -1131,6 +1169,7 @@ public final class SyncJobRunner implements JobRunner {
         result.mcVersion = context.info.mcVersion;
         result.skriptVersion = context.info.skriptVersion;
         result.pluginVersion = context.info.pluginVersion;
+        result.registeredCommands = context.registeredCommands;
         result.reloaded = report != null && report.reloaded();
         result.fullReload = context.plan.fullReload() || (report != null && report.fullReload());
 
@@ -1622,6 +1661,7 @@ public final class SyncJobRunner implements JobRunner {
         volatile FileSyncer.Result files;
         volatile SkriptBridge.ReloadReport completionReport;
         volatile Throwable completionFailure;
+        volatile List<String> registeredCommands;
         volatile Runnable completionTask;
         volatile ApiTypes.SyncResult finalResult;
         volatile SkriptBridge.ReloadReport finalReport;

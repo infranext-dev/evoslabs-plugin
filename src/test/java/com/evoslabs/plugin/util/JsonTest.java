@@ -24,6 +24,7 @@ class JsonTest {
         original.mcVersion = "1.21.11";
         original.skriptVersion = "2.9.0";
         original.pluginVersion = "0.1.0-SNAPSHOT";
+        original.registeredCommands = java.util.List.of("heal", "warp");
 
         String json = Json.gson().toJson(original);
         ApiTypes.SyncResult parsed = Json.parse(json, ApiTypes.SyncResult.class);
@@ -47,6 +48,7 @@ class JsonTest {
         assertEquals("1.21.11", parsed.mcVersion);
         assertEquals("2.9.0", parsed.skriptVersion);
         assertEquals("0.1.0-SNAPSHOT", parsed.pluginVersion);
+        assertEquals(java.util.List.of("heal", "warp"), parsed.registeredCommands);
     }
 
     @Test
