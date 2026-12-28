@@ -54,6 +54,8 @@ public final class SyncPoller {
     private volatile String projectId;
     private volatile ApiTypes.Manifest manifest;
     private volatile ApiTypes.ServerInfo info;
+    /** Last info payload the backend acknowledged; null means send full info. */
+    private volatile ApiTypes.ServerInfo lastSentInfo;
     private volatile String lastError;
     private long lastNetworkLog;
 
@@ -269,17 +271,24 @@ public final class SyncPoller {
             logNetworkError(Level.WARNING, "Poll failed: " + throwable.getMessage());
             return;
         }
-        AsyncStage http = nextAsyncStage(operation, () -> executePoll(operation, token, captured));
+        // Heartbeats omit the whole info object when nothing changed; the
+        // backend keeps its stored info. This keeps the 5s poll lean while
+        // still resending full plugin lists after any change or a link.
+        ApiTypes.ServerInfo payload = ServerFingerprint.sameInfo(lastSentInfo, captured)
+                ? null : captured;
+        AsyncStage http = nextAsyncStage(operation,
+                () -> executePoll(operation, token, captured, payload));
         if (http != null) submitAsync(http);
     }
 
     private void executePoll(
             Operation operation,
             String token,
-            ApiTypes.ServerInfo captured
+            ApiTypes.ServerInfo captured,
+            ApiTypes.ServerInfo infoPayload
     ) {
         try {
-            ApiTypes.PollResponse response = operation.client.poll(token, captured);
+            ApiTypes.PollResponse response = operation.client.poll(token, infoPayload);
             MainStage result = nextMainStage(operation,
                     () -> applyPollSuccess(token, captured, response));
             if (result != null) submitMain(result);
@@ -307,6 +316,7 @@ public final class SyncPoller {
         projectId = response.projectId;
         manifest = response.manifest;
         info = captured;
+        lastSentInfo = captured;
         lastError = null;
         if (response.job != null) {
             ApiTypes.JobRef job = response.job;
@@ -482,6 +492,7 @@ public final class SyncPoller {
         projectId = null;
         manifest = null;
         info = null;
+        lastSentInfo = null;
         lastError = null;
     }
 
