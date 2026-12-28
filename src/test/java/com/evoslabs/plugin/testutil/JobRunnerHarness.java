@@ -63,6 +63,8 @@ public final class JobRunnerHarness {
     private final ApiTypes.ServerInfo info;
     private final AtomicInteger fingerprintCalls = new AtomicInteger();
     private final Map<Integer, FingerprintControl> fingerprintControls = new ConcurrentHashMap<>();
+    private final List<Boolean> registeredCommandMainFlags = new CopyOnWriteArrayList<>();
+    private volatile List<String> registeredCommands;
     private volatile Path managedRoot;
 
     public JobRunnerHarness() {
@@ -130,7 +132,8 @@ public final class JobRunnerHarness {
                     captures.add(capture);
                     return capture;
                 },
-                logger
+                logger,
+                this::captureRegisteredCommands
         );
     }
 
@@ -191,6 +194,19 @@ public final class JobRunnerHarness {
             RuntimeException failure
     ) {
         fingerprintControls.put(call, new FingerprintControl(entered, release, failure));
+    }
+
+    public void registeredCommands(List<String> commands) {
+        this.registeredCommands = commands == null ? null : List.copyOf(commands);
+    }
+
+    public List<Boolean> registeredCommandMainFlags() {
+        return List.copyOf(registeredCommandMainFlags);
+    }
+
+    private List<String> captureRegisteredCommands() {
+        registeredCommandMainFlags.add(scheduler.isMainThread());
+        return registeredCommands;
     }
 
     private ApiTypes.ServerInfo captureFingerprint() {

@@ -24,6 +24,7 @@ class JsonTest {
         original.mcVersion = "1.21.11";
         original.skriptVersion = "2.9.0";
         original.pluginVersion = "0.1.0-SNAPSHOT";
+        original.registeredCommands = java.util.List.of("heal", "warp");
 
         String json = Json.gson().toJson(original);
         ApiTypes.SyncResult parsed = Json.parse(json, ApiTypes.SyncResult.class);
@@ -47,5 +48,39 @@ class JsonTest {
         assertEquals("1.21.11", parsed.mcVersion);
         assertEquals("2.9.0", parsed.skriptVersion);
         assertEquals("0.1.0-SNAPSHOT", parsed.pluginVersion);
+        assertEquals(java.util.List.of("heal", "warp"), parsed.registeredCommands);
+    }
+
+    @Test
+    void optionalServerStateFieldsAreOptionalOnTheWire() {
+        ApiTypes.ServerInfo minimal = new ApiTypes.ServerInfo();
+        minimal.name = "server";
+        minimal.fork = "Paper";
+        minimal.mcVersion = "1.21";
+        minimal.skriptVersion = "2.17.2";
+        minimal.pluginVersion = "0.2.0";
+        minimal.addons = java.util.List.of("Skript");
+
+        String minimalJson = Json.gson().toJson(minimal);
+        assertTrue(!minimalJson.contains("installedPlugins"));
+        assertTrue(!minimalJson.contains("permissionPluginPresent"));
+        assertTrue(!minimalJson.contains("defaultPlayerCapabilities"));
+        assertEquals("server", Json.parse(minimalJson, ApiTypes.ServerInfo.class).name);
+
+        ApiTypes.ServerInfo full = new ApiTypes.ServerInfo();
+        full.name = "server";
+        full.fork = "Paper";
+        full.mcVersion = "1.21";
+        full.skriptVersion = "2.17.2";
+        full.pluginVersion = "0.2.0";
+        full.addons = java.util.List.of("LuckPerms", "Skript");
+        full.installedPlugins = java.util.List.of("LuckPerms 5.4.7", "Skript 2.17.2");
+        full.permissionPluginPresent = true;
+
+        String fullJson = Json.gson().toJson(full);
+        ApiTypes.ServerInfo parsed = Json.parse(fullJson, ApiTypes.ServerInfo.class);
+        assertEquals(java.util.List.of("LuckPerms 5.4.7", "Skript 2.17.2"), parsed.installedPlugins);
+        assertEquals(Boolean.TRUE, parsed.permissionPluginPresent);
+        assertTrue(!fullJson.contains("defaultPlayerCapabilities"));
     }
 }

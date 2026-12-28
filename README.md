@@ -53,7 +53,7 @@ On first launch, the plugin generates `plugins/EvosLabs/config.yml` pointing to 
    /evos link ABC1-DEF2
    ```
 
-4. The plugin reports your server fork label, Minecraft version, Skript version, plugin version, and installed plugin names so EvosLabs can detect missing Skript, version drift, or missing addons.
+4. The plugin reports your server fork label, Minecraft version, Skript version, plugin version, enabled plugin names and versions, and whether a known permission plugin (or Vault permission provider) is present, so EvosLabs can detect missing Skript, version drift, missing addons, and choose a command shape that matches the server.
 
 One project links to at most one server. Re-linking replaces the previous link and revokes its token. The plaintext token stays locally in `plugins/EvosLabs/server-token` (owner-only permissions where supported) and is never printed to chat or logs; the EvosLabs API stores only its SHA-256 hash.
 
@@ -86,9 +86,10 @@ A full reload of all managed scripts happens when explicitly requested, when the
 
 ## Data Sent & Not Sent
 
-- **Sent on link/status/poll:** server fork label, Minecraft version, Skript version (if installed), plugin version, and installed plugin names (for addon compatibility checks).
-- **Sent on sync:** per-script status (`loaded`, `unchanged`, `backed_up`, `removed`, `failed`), bounded reload diagnostics (file, line, severity, message), and timing metadata.
-- **Never sent:** full server logs, player data, world files, or any files outside `plugins/Skript/scripts/<folder>`.
+- **Sent on link, and on a poll only when server state changed:** server fork label, Minecraft version, Skript version (if installed), plugin version, installed plugin names (for addon compatibility checks), enabled plugin names and versions (for example `LuckPerms 5.4.7`), and a boolean stating whether a known permission plugin or a registered Vault permission provider is present. Unchanged heartbeats send no server info, so the 5-second poll stays small and the backend keeps the last reported state.
+- **Not sent:** default-player capabilities. Bukkit does not expose reliable default permission rules for vanilla commands, so the plugin omits this field instead of guessing.
+- **Sent on sync:** per-script status (`loaded`, `unchanged`, `backed_up`, `removed`, `failed`), bounded reload diagnostics (file, line, severity, message), timing metadata, and after a Skript reload the names of commands registered in the server's command map. The command list is registration proof only; the plugin never runs a command to probe it.
+- **Never sent:** full server logs, player names, IP addresses, chat, world data, or any files outside `plugins/Skript/scripts/<folder>`.
 
 See the [EvosLabs Privacy Policy](https://evoslabs.dev/privacy) and [Terms of Service](https://evoslabs.dev/terms) for full details.
 

@@ -31,7 +31,9 @@ public class FakeEvosApi implements EvosApiClient {
 
     private String lastLinkCode;
     private String lastPreviousToken;
+    private ApiTypes.ServerInfo lastLinkInfo;
     private String lastPollToken;
+    private ApiTypes.ServerInfo lastPollInfo;
     private String lastSnapshotToken;
     private String lastFilesToken;
     private String lastFilesSnapshotId;
@@ -46,6 +48,7 @@ public class FakeEvosApi implements EvosApiClient {
         linkCount++;
         lastLinkCode = code;
         lastPreviousToken = previousToken;
+        lastLinkInfo = info;
         return linkResponse;
     }
 
@@ -54,6 +57,7 @@ public class FakeEvosApi implements EvosApiClient {
             throws ApiException, IOException, InterruptedException {
         pollCount++;
         lastPollToken = token;
+        lastPollInfo = info;
         return pollResponses.isEmpty() ? pollResponse : pollResponses.removeFirst();
     }
 
@@ -161,8 +165,16 @@ public class FakeEvosApi implements EvosApiClient {
         return lastPreviousToken;
     }
 
+    public synchronized ApiTypes.ServerInfo lastLinkInfo() {
+        return lastLinkInfo;
+    }
+
     public synchronized String lastPollToken() {
         return lastPollToken;
+    }
+
+    public synchronized ApiTypes.ServerInfo lastPollInfo() {
+        return lastPollInfo;
     }
 
     public synchronized String lastSnapshotToken() {

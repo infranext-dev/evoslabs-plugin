@@ -9,6 +9,10 @@ public interface EvosApiClient extends AutoCloseable {
     ApiTypes.LinkResponse link(String code, String previousToken, ApiTypes.ServerInfo info)
             throws ApiException, IOException, InterruptedException;
 
+    /**
+     * Heartbeat and job pickup. {@code info} may be null when server state is
+     * unchanged, so the backend keeps its stored server info.
+     */
     ApiTypes.PollResponse poll(String token, ApiTypes.ServerInfo info)
             throws ApiException, IOException, InterruptedException;
 

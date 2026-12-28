@@ -47,6 +47,8 @@ public final class PollerHarness {
     private final List<Boolean> fingerprintMainFlags = new CopyOnWriteArrayList<>();
     private final Object claimLock = new Object();
     private volatile PluginSettings settings;
+    private volatile List<String> installedPlugins;
+    private volatile Boolean permissionPluginPresent;
     private final AtomicReference<LatchControl> fingerprintBlock = new AtomicReference<>();
 
     /** Creates and starts a poller, matching the concise Task 8 brief example. */
@@ -112,7 +114,14 @@ public final class PollerHarness {
         info.skriptVersion = "fake";
         info.pluginVersion = "test";
         info.addons = List.of();
+        info.installedPlugins = installedPlugins;
+        info.permissionPluginPresent = permissionPluginPresent;
         return info;
+    }
+
+    public void serverState(List<String> plugins, Boolean permissionPluginPresent) {
+        this.installedPlugins = plugins == null ? null : List.copyOf(plugins);
+        this.permissionPluginPresent = permissionPluginPresent;
     }
 
     public SyncPoller poller() {

@@ -41,6 +41,28 @@ class SyncPollerTest {
     }
 
     @Test
+    void serverInfoIsSentOnFirstPollAndOnlyWhenItChanges() {
+        PollerHarness h = new PollerHarness();
+        h.serverState(List.of("LuckPerms 5.4.7", "Skript 2.17.2"), true);
+
+        h.tick();
+        assertNotNull(h.api().lastPollInfo(), "first heartbeat did not send server info");
+        assertEquals(List.of("LuckPerms 5.4.7", "Skript 2.17.2"),
+                h.api().lastPollInfo().installedPlugins);
+        assertEquals(Boolean.TRUE, h.api().lastPollInfo().permissionPluginPresent);
+
+        h.tick();
+        assertNull(h.api().lastPollInfo(), "unchanged heartbeat resent full plugin list");
+
+        h.serverState(List.of("Skript 2.17.2"), false);
+        h.tick();
+        assertNotNull(h.api().lastPollInfo(), "changed server state was not resent");
+        assertEquals(List.of("Skript 2.17.2"), h.api().lastPollInfo().installedPlugins);
+        assertEquals(Boolean.FALSE, h.api().lastPollInfo().permissionPluginPresent);
+        h.assertNoTaskFailures();
+    }
+
+    @Test
     void fingerprintCaptureIsOnMainAndHttpIsAsync() {
         PollerHarness h = new PollerHarness();
 

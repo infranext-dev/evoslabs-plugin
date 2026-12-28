@@ -62,6 +62,23 @@ class SyncJobRunnerTest {
     }
 
     @Test
+    void reloadResultIncludesRegisteredCommandsCapturedOnMain() throws Exception {
+        JobRunnerHarness h = new JobRunnerHarness(temp);
+        h.registeredCommands(List.of("heal", "warp"));
+        h.startJob();
+        h.completeReloadSuccessfully();
+        h.runMainTasks();
+        h.runAsyncWorkerWithMainDrain();
+        h.runDueTasksConcurrently();
+
+        assertEquals(1, h.postedResults().size());
+        assertTrue(h.postedResults().get(0).ok);
+        assertEquals(List.of("heal", "warp"), h.postedResults().get(0).registeredCommands);
+        assertEquals(List.of(true), h.registeredCommandMainFlags());
+        h.assertNoTaskFailures();
+    }
+
+    @Test
     void reloadLongerThanFifteenSecondsCanSucceed() throws Exception {
         JobRunnerHarness h = new JobRunnerHarness(temp);
         h.startJob();
