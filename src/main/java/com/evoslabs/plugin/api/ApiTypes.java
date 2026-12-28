@@ -31,6 +31,23 @@ public final class ApiTypes {
         public String pluginVersion;
         /** Every installed Bukkit plugin name; the backend matches addons. */
         public List<String> addons = new ArrayList<>();
+        /**
+         * Names and versions of enabled plugins, e.g. "LuckPerms 5.4.7".
+         * Null omits the field; an old backend ignores it and a new backend
+         * treats an absent field as unknown.
+         */
+        public List<String> installedPlugins;
+        /**
+         * True only when an enabled known permission plugin or an active
+         * Vault permission provider is present. Null omits the field.
+         */
+        public Boolean permissionPluginPresent;
+        /**
+         * Default non-op capabilities. Always null (omitted) because Bukkit
+         * does not expose a reliable default permission view for vanilla
+         * commands; sending a guess would be a false claim.
+         */
+        public List<String> defaultPlayerCapabilities;
     }
 
     public static final class Warning {
