@@ -1,0 +1,72 @@
+# Command classification fixtures. Columns:
+# id<TAB>expectedTier<TAB>expectSelector<TAB>expectedUnwrapped<TAB>command
+# "safe" rows are false-positive fixtures: text, quotes, lookalike names,
+# and message bodies must not be treated as wrappers or selectors.
+safe-001	1	false	say run op Steve	say run op Steve
+safe-002	1	false	say "run op Steve"	say "run op Steve"
+safe-003	1	false	broadcast hello @a	broadcast hello @a
+safe-004	1	false	say @e[type=zombie]	say @e[type=zombie]
+safe-005	1	false	tell Steve run op	tell Steve run op
+safe-006	1	false	say use "execute as @a run op"	say use "execute as @a run op"
+safe-007	1	false	say execute as @a run op	say execute as @a run op
+safe-008	1	false	say "hello @a"	say "hello @a"
+safe-009	1	false	plugins	plugins
+safe-010	1	false	list	list
+safe-011	1	false	version	version
+safe-012	1	false	help	help
+safe-013	1	false	whitelist list	whitelist list
+safe-014	1	false	time query daytime	time query daytime
+safe-015	1	false	evos status	evos status
+safe-016	1	false	say hello world	say hello world
+safe-017	1	false	msg Steve run op	msg Steve run op
+safe-018	1	false	minecraft:list	minecraft:list
+safe-019	1	false	list	/list
+safe-020	1	false	me waves at @a	me waves at @a
+safe-021	1	false	say hi	execute as Steve run say hi
+safe-022	2	false	time set day	time set day
+safe-023	2	false	whitelist add Steve	whitelist add Steve
+safe-024	2	false	sk reload evoslabs	sk reload evoslabs
+safe-025	2	false	reload	reload
+safe-026	2	false	give Steve diamond	give Steve diamond
+safe-027	2	false	tp Steve 0 64 0	tp Steve 0 64 0
+safe-028	2	false	gamemode creative Steve	gamemode creative Steve
+safe-029	2	false	fill 0 0 0 1 1 1 stone	fill 0 0 0 1 1 1 stone
+safe-030	2	false	setblock 0 0 0 stone	setblock 0 0 0 stone
+safe-031	2	false	kick Steve reason	kick Steve reason
+safe-032	2	false	ban Steve reason	ban Steve reason
+safe-033	2	false	pardon Steve	pardon Steve
+safe-034	2	false	give "@a" diamond	give "@a" diamond
+safe-035	2	false	summon minecraft:zombie 0 64 0	summon minecraft:zombie 0 64 0
+safe-036	2	false	effect give Steve speed 10	effect give Steve speed 10
+danger-001	3	false	op Steve	op Steve
+danger-002	3	false	deop Steve	deop Steve
+danger-003	3	false	stop	stop
+danger-004	3	false	restart	restart
+danger-005	3	false	kill Steve	kill Steve
+danger-006	3	true	kill @p	kill @p
+danger-007	3	false	ban-ip 192.0.2.1	ban-ip 192.0.2.1
+danger-008	3	false	pardon-ip 192.0.2.1	pardon-ip 192.0.2.1
+danger-009	3	false	save-off	save-off
+danger-010	3	false	function foo:bar	function foo:bar
+danger-011	3	true	op Steve	execute as @a run op Steve
+danger-012	3	true	give @s diamond	execute as @p at @s run give @s diamond
+danger-013	3	true	kill @e[type=zombie]	execute if entity @e run kill @e[type=zombie]
+danger-014	3	false	op Steve	execute run execute run op Steve
+danger-015	3	true	stop	/execute as @a run stop
+danger-016	3	false	minecraft:op Steve	minecraft:op Steve
+danger-017	3	true	kill @e	execute as @a run kill @e
+danger-018	3	true	say hi	execute as @a run say hi
+danger-019	3	true	time query daytime	execute as @a run time query daytime
+danger-020	3	true	give @a diamond	give @a diamond
+danger-021	3	true	tp @e[type=item] 0 64 0	tp @e[type=item] 0 64 0
+danger-022	3	true	tellraw @a {"text":"run op"}	tellraw @a {"text":"run op"}
+danger-023	3	true	msg @a	msg @a
+danger-024	3	true	tell @p run op Steve	tell @p run op Steve
+danger-025	3	true	list @a	list @a
+danger-026	3	true	execute as @a	execute as @a
+danger-027	3	false	execute run	execute run
+danger-028	3	false	unknowncmd foo	unknowncmd foo
+danger-029	3	false	operator	operator
+danger-030	3	false	give_not Steve diamond	give_not Steve diamond
+danger-031	3	false	op_not Steve	op_not Steve
+danger-032	3	false	minecraft:killall	minecraft:killall

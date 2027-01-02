@@ -23,6 +23,20 @@ sync:
   # Values are clamped to the inclusive range 1000..300000.
   reload_timeout_ms: 60000
 
+# Outbound WebSocket console
+console:
+  # Connect outbound to the EvosLabs console socket while linked. HTTP poll
+  # remains active as a fallback when the socket is unavailable.
+  enabled: true
+  # WebSocket heartbeat interval in milliseconds (1000..120000).
+  heartbeat_ms: 15000
+  # Console line batch flush interval in milliseconds (50..10000).
+  batch_ms: 250
+  # Maximum console lines per batch frame (1..400).
+  batch_lines: 50
+  # Maximum unacknowledged frames kept for reconnect backfill (16..4096).
+  ring_capacity: 512
+
 # Optional display name for this server on the EvosLabs dashboard.
 # Empty means the Bukkit implementation name (for example "Paper").
 server_name: ""
