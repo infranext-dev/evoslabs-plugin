@@ -89,6 +89,7 @@ A full reload of all managed scripts happens when explicitly requested, when the
 - **Sent on link, and on a poll only when server state changed:** server fork label, Minecraft version, Skript version (if installed), plugin version, installed plugin names (for addon compatibility checks), enabled plugin names and versions (for example `LuckPerms 5.4.7`), and a boolean stating whether a known permission plugin or a registered Vault permission provider is present. Unchanged heartbeats send no server info, so the 5-second poll stays small and the backend keeps the last reported state.
 - **Not sent:** default-player capabilities. Bukkit does not expose reliable default permission rules for vanilla commands, so the plugin omits this field instead of guessing.
 - **Sent on sync:** per-script status (`loaded`, `unchanged`, `backed_up`, `removed`, `failed`), bounded reload diagnostics (file, line, severity, message), timing metadata, and after a Skript reload the names of commands registered in the server's command map. The command list is registration proof only; the plugin never runs a command to probe it.
+- **Sent on the outbound WebSocket console (when enabled and linked):** bounded server console lines on a redacted WebSocket stream, heartbeats, and command acknowledgements. Each frame carries a per-boot id and sequence number. Console commands from the workspace are lease-fenced and idempotent; duplicate or late frames are never executed twice. If the socket is unavailable, polling carries the console command fallback.
 - **Never sent:** full server logs, player names, IP addresses, chat, world data, or any files outside `plugins/Skript/scripts/<folder>`.
 
 See the [EvosLabs Privacy Policy](https://evoslabs.dev/privacy) and [Terms of Service](https://evoslabs.dev/terms) for full details.
@@ -105,6 +106,13 @@ sync:
   verify_window_ms: 1500
   auto_reload: true
   reload_timeout_ms: 60000    # clamped to 1000..300000
+
+console:
+  enabled: true               # outbound WebSocket console while linked
+  heartbeat_ms: 15000         # clamped to 1000..120000
+  batch_ms: 250               # clamped to 50..10000
+  batch_lines: 50             # clamped to 1..400
+  ring_capacity: 512          # clamped to 16..4096 unacknowledged frames
 
 server_name: ""               # optional label; empty uses server implementation name
 ```

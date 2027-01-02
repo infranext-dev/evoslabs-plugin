@@ -167,4 +167,45 @@ public final class ApiTypes {
         public String error;
         public String code;
     }
+
+    // ── WebSocket console poll fallback ───────────────────────────────
+
+    public static final class ConsolePollRequest {
+        public String bootId;
+        public long lastAckedSeq;
+        public long leaseEpoch;
+    }
+
+    public static final class ConsoleCommand {
+        public String commandId;
+        public String command;
+        public long leaseEpoch;
+        public String bootId;
+        public Long issuedAt;
+    }
+
+    public static final class ConsolePollResponse {
+        public long leaseEpoch;
+        public Long ackedSeq;
+        public List<ConsoleCommand> commands = new ArrayList<>();
+        public List<ConsoleRuleDto> rules = new ArrayList<>();
+    }
+
+    public static final class ConsoleRuleDto {
+        public String id;
+        public String pattern;
+        public String action = "drop";
+        public boolean enabled = true;
+    }
+
+    public static final class ConsoleAck {
+        public String bootId;
+        public long leaseEpoch;
+        public String commandId;
+        public String status;
+        public String detail;
+        public Integer tier;
+        public Boolean selector;
+        public String normalizedCommand;
+    }
 }

@@ -81,6 +81,23 @@ public final class EvosApi implements EvosApiClient {
         post("/v1/servers/unlink", token, new Object(), Empty.class);
     }
 
+    @Override
+    public ApiTypes.ConsolePollResponse pollConsole(String token, String bootId,
+                                                    long lastAckedSeq, long leaseEpoch)
+            throws ApiException, IOException, InterruptedException {
+        ConsolePollPayload body = new ConsolePollPayload();
+        body.bootId = bootId;
+        body.lastAckedSeq = lastAckedSeq;
+        body.leaseEpoch = leaseEpoch;
+        return post("/v1/servers/console/poll", token, body, ApiTypes.ConsolePollResponse.class);
+    }
+
+    @Override
+    public void postConsoleAck(String token, ApiTypes.ConsoleAck ack)
+            throws ApiException, IOException, InterruptedException {
+        post("/v1/servers/console/ack", token, ack, Empty.class);
+    }
+
     // ── plumbing ──────────────────────────────────────────────────────
 
     private <T> T get(String path, String token, Class<T> type)
@@ -150,6 +167,12 @@ public final class EvosApi implements EvosApiClient {
     private static final class FilesPayload {
         String snapshotId;
         List<String> paths;
+    }
+
+    private static final class ConsolePollPayload {
+        String bootId;
+        long lastAckedSeq;
+        long leaseEpoch;
     }
 
     private static final class Empty {

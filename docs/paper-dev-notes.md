@@ -25,6 +25,17 @@ The plugin uses `plugin.yml` rather than `paper-plugin.yml` so it stays compatib
 - When Skript asynchronous loading is disabled (`script loader thread size` = 0), Skript itself parses synchronously on the main thread.
 - Folia is not supported; the plugin assumes a main server thread.
 
+## Outbound WebSocket console
+
+- **Outbound only:** the plugin connects to `/v1/servers/console` over WSS (or loopback WS for local tests). The bearer token is sent in the `Authorization` header, never in a URL.
+- **Identity and ordering:** every boot gets a new random `bootId`; sequenced frames carry a monotonic per-boot `seq`. The hello handshake uses `seq = 0` and reports `oldestRetainedSeq`, `nextSeq`, and `droppedFrames` so reconnect backfill can replay retained frames with their original sequence numbers.
+- **Ring buffer:** `console.ring_capacity` bounds unacknowledged outbound frames. When full, the oldest frame is dropped and counted as a gap. Server `ack` frames advance a cumulative sequence watermark.
+- **Heartbeat and batching:** heartbeats run every `console.heartbeat_ms`; console lines are batched by `console.batch_lines` or `console.batch_ms`. Lines pass through the in-plugin redactor and persisted drop rules, and plugin-internal loggers are skipped.
+- **Lease epochs and idempotent commands:** inbound command frames must match the active boot id and server-issued lease epoch. A command id is persisted as `started` before dispatch, so duplicates, poll-fallback replays, late frames on an old socket, and restarts never execute the same command twice. A stale lease rejection does not poison the command id.
+- **Poll fallback:** while the WebSocket handshake is not active, a periodic HTTP poll carries lease updates, commands, acks, and rules through the same lease-fenced, idempotent command service.
+- **Command classification:** `CommandClassifier` unwraps nested `execute ... run <command>` wrappers token-by-token (quoted text is never a wrapper), classifies the inner command into tiers 1/2/3, and escalates any command using a Minecraft selector outside message text to tier 3.
+- **Persisted rules:** `plugins/EvosLabs/console-state.json` stores the last accepted lease epoch, up to 1024 processed command ids, and console drop rules. The `bootId`, sequence counter, and outbound ring are per-process and are not persisted.
+
 ## HTTP and security
 
 - Uses Java's built-in `java.net.http.HttpClient`.
