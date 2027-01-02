@@ -3,6 +3,7 @@ version: "${version}"
 main: com.evoslabs.plugin.EvosLabsPlugin
 description: Link a Paper server to EvosLabs and load workspace scripts on demand.
 api-version: "1.21"
+load: STARTUP
 authors: [EvosLabs]
 website: https://evoslabs.dev/
 softdepend: [Skript]
